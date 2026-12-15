@@ -216,7 +216,7 @@ npm run test:quota
 
 `npm run test:ui` 会修改目标演示队列；只能对单独启动的演示服务运行，可用 `TEST_ORIGIN` 指定地址。不得对真实队列运行。更多说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-CI 配置执行语法检查、核心回归及发布审查；尚未在远程 GitHub 执行，不代表已验证所有平台或真实网站。
+GitHub Actions 在 Windows 和 Ubuntu 上使用 Node.js 22、24 执行语法检查、核心回归及发布审查。需要浏览器的交互和下载测试使用本地隔离环境验证。
 
 ## 文档与发布
 
