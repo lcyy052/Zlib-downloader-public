@@ -58,7 +58,11 @@ test('native fetch uses configured proxy while loopback stays direct', { skip: t
     assert.equal(network.active, true);
     assert.equal(await (await fetch('http://download-proxy-fixture.invalid/resource', { signal: AbortSignal.timeout(5000) })).text(), 'fixture');
     assert.equal(await (await fetch(`${address}/local`, { signal: AbortSignal.timeout(5000) })).text(), 'fixture');
-    assert.deepEqual(tunnels, ['download-proxy-fixture.invalid:80']);
-    assert.deepEqual(requests, ['/resource', '/local']);
+    // Node versions use either CONNECT or an absolute-form HTTP proxy request.
+    // Both must route the remote host through this proxy and bypass it locally.
+    const absoluteRequests = requests.filter(url => url === 'http://download-proxy-fixture.invalid/resource');
+    assert.equal(tunnels.length + absoluteRequests.length, 1);
+    assert.ok(tunnels.every(host => host === 'download-proxy-fixture.invalid:80'));
+    assert.deepEqual(requests.map(url => new URL(url, address).pathname), ['/resource', '/local']);
   } finally { restore?.(); for (const socket of sockets) socket.destroy(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 });

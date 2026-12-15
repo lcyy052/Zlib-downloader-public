@@ -35,3 +35,27 @@ test('a failed Chrome fallback does not block the next transfer', async () => {
   await assert.rejects(library.runBrowserTransfer(async () => { throw new Error('first failed'); }), /first failed/);
   assert.equal(await library.runBrowserTransfer(async () => 'second completed'), 'second completed');
 });
+
+test('verification recovery reads the held page without treating an API challenge as cleared', async () => {
+  const library = provider(), url = 'https://fixture.example/booklist/1/hash/list.html';
+  let inspections = 0;
+  library.checkPage = async () => { inspections++; };
+  library.booklistRecovery = { url, page: { isClosed: () => false, url: () => url, locator: () => ({ count: async () => 1 }) } };
+  library.booklistVerificationUrl = url;
+  assert.equal((await library.booklistVerificationState(url)).available, false);
+  assert.equal(inspections, 0);
+  library.booklistVerificationUrl = null;
+  assert.equal((await library.booklistVerificationState(url)).available, true);
+  library.checkPage = async () => { throw Object.assign(new Error('Verify'), { code: 'SITE_VERIFICATION_REQUIRED' }); };
+  assert.equal((await library.booklistVerificationState(url)).available, false);
+});
+
+test('retry resets only its own held booklist page and preserves another recovery tab', async () => {
+  const library = provider(); let closed = 0;
+  const other = {};
+  library.recoveryPage = other;
+  library.booklistRecovery = { page: { isClosed: () => false, close: async () => { closed++; } } };
+  await library.resetBooklistRecovery();
+  assert.equal(closed, 1); assert.equal(library.booklistRecovery, null);
+  assert.equal(library.recoveryPage, other);
+});

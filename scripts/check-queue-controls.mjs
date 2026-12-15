@@ -65,13 +65,16 @@ try {
           if (action === 'batch-pause' && job.status === 'running') job.status = 'queued';
         }
         if (action === 'batch-resume') startEligible();
+      } else if (action === 'batch-retry-failed') {
+        for (const job of jobs) if (job.status === 'failed' && job.sources.some(source => source.id === id)) job.status = 'queued';
+        startEligible();
       } else throw new Error('Unexpected fixture action: ' + action);
       update(); return route.fulfill({ json: { ok: true } });
     }
     if (pathname === '/api/quota-recovery') {
       const input = route.request().postDataJSON();
       Object.assign(fixture.settings, input);
-      fixture.queue.quotaRecovery = { enabled: input.quotaAutoResume, intervalMinutes: input.quotaCheckMinutes, message: '等待定时检查', nextCheckAt: '2026-10-15T04:00:00.000Z' };
+      fixture.queue.quotaRecovery = { enabled: input.quotaAutoResume, intervalMinutes: input.quotaCheckMinutes, message: '等待定时检查', lastCheckedAt: '2026-10-15T03:45:00.000Z', quota: { used: 999, limit: 999 }, nextCheckAt: '2026-10-15T04:00:00.000Z' };
       return route.fulfill({ json: { settings: fixture.settings } });
     }
     if (pathname === '/api/quota/check') return route.fulfill({ json: { available: false, quota: { used: 999, limit: 999 }, message: '每日下载额度仍已用完，继续等待' } });
@@ -193,6 +196,7 @@ try {
   await page.locator('#quota-check-minutes').fill('15');
   await page.locator('#quota-recovery-form button[type="submit"]').click();
   await page.waitForFunction(() => document.querySelector('#quota-recovery-status').textContent.includes('下次检查'));
+  assert.match(await page.locator('#quota-recovery-status').innerText(), /上次检查.*已用 999 \/ 999.*下次检查/);
   assert.equal(fixture.settings.quotaAutoResume, true); assert.equal(fixture.settings.quotaCheckMinutes, 15);
   await page.locator('#quota-check-now').click();
   await page.waitForFunction(() => document.querySelector('#quota-check-result').textContent.includes('每日限额 999'));
@@ -224,6 +228,19 @@ try {
   await waitTitle('总队列已暂停');
   assert.equal(await page.locator('#resume-queue').isEnabled(), false);
   assert.match(await page.locator('#queue-control-description').innerText(), /暂无待下载/);
+  jobs[0].status = 'failed';
+  jobs[2].status = 'failed';
+  update(); await page.reload();
+  await page.locator('.nav[data-view="queue"]').click();
+  assert.match(await action('a', 'batch-retry-failed').innerText(), /重试全部失败（1）/);
+  await action('a', 'batch-retry-failed').click();
+  await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('失败书籍已重新排队'));
+  assert.equal(jobs[0].status, 'queued');
+  assert.equal(jobs[1].status, 'completed');
+  assert.equal(jobs[2].status, 'failed');
+  assert.equal(fixture.queue.paused, true);
+  assert.equal(await action('a', 'batch-retry-failed').count(), 0);
+  assert.equal(await action('b', 'batch-retry-failed').count(), 1);
   assert.deepEqual(errors, []);
   console.log('PASS: queue controls, quota recovery settings and next-check display, manual hold, desktop/mobile layout, no script errors. Isolated fixtures only; no production mutations or downloads.');
 } finally {

@@ -107,6 +107,45 @@ test('browser busy and persistence errors keep the queue paused', async t => {
   assert.equal(queue.paused, true);
 });
 
+test('a busy browser defers a due check by a minute, then logs the refreshed result', async t => {
+  const fixture = await setup(t);
+  const { monitor, provider, queue } = fixture;
+  const events = [];
+  monitor.onEvent = (event, details) => events.push({ event, ...details });
+  monitor.tick();
+  const due = Date.parse(monitor.state.nextCheckAt);
+  let now = due;
+  monitor.now = () => now;
+  provider.active = 1; monitor.tick();
+  assert.equal(Date.parse(monitor.state.nextCheckAt), due + 60000);
+  assert.equal(fixture.checks, 0);
+  provider.active = 0;
+  provider.checkDownloadQuota = async () => ({ available: true, refreshed: true, quota: { used: 0, limit: 999 } });
+  now += 60000; monitor.tick(); await monitor.pending; await queue.pumpTask;
+  assert.equal(fixture.downloads, 1);
+  assert.deepEqual(events, [{ event: 'quota_recovery_check_completed', outcome: 'resumed', refreshed: true }]);
+});
+
+test('a quota resume refreshes the previously held book alone before reopening parallel work', async t => {
+  const { provider, queue } = await setup(t);
+  queue.setConcurrency(2);
+  queue.jobs[1].sources[0].state = 'active';
+  provider.canReuseDownloadPage = url => url === queue.jobs[1].book.url;
+  const attempts = [];
+  provider.download = async (book, directory, signal, progress, options) => {
+    attempts.push([book.url, options.resumeProbe]);
+    throw downloadLimitFromText('999/999 每日限额');
+  };
+  await queue.action('resume'); await queue.pumpTask;
+  assert.deepEqual(attempts, [[queue.jobs[1].book.url, true]]);
+  assert.equal(queue.autoPause.kind, 'quota');
+  assert.ok(queue.jobs.every(job => job.status === 'queued'));
+  provider.canReuseDownloadPage = () => false;
+  await queue.action('resume'); await queue.pumpTask;
+  assert.deepEqual(attempts[1], [queue.jobs[0].book.url, true]);
+  assert.equal(attempts.length, 2);
+});
+
 test('explicit quota waiting arms a manually paused queue without a single download attempt', async t => {
   const fixture = await setup(t); const { queue, monitor } = fixture;
   queue.autoPause = null; queue.lastError = '';

@@ -4,11 +4,12 @@ import { mkdir, writeFile, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { buildSearchUrl } from './utils.js';
 import { demoBooks } from './demo.js';
-import { resolveBrowser, pageAccessProblem } from './browser-config.js';
+import { resolveBrowser, pageAccessProblem, suppressDownloadBubble } from './browser-config.js';
 import { findDownloadButton } from './download-link.js';
+import { downloadHttpError } from './download-errors.js';
 import { bookFilename, reserveFilename } from './download-name.js';
 import { validateBooklistUrl } from './booklist.js';
-import { booklistPageState, booklistResponseInfo, readBooklistResponse, booklistResponseDiagnostic, booklistDomDiagnostic, booklistApiCursor, fetchBooklistApiPage, booklistApiRecords } from './booklist-pagination.js';
+import { importBooklistPages } from './booklist-import.js';
 import { watchDownload } from './download-watch.js';
 import { downloadHttp, isDownloadNetworkError } from './http-download.js';
 import { downloadWithBrowserStream } from './browser-stream-download.js';
@@ -27,8 +28,46 @@ async function closePage(page, timeoutMs = 2000) {
   clearTimeout(timer);
 }
 
+function sameBookPage(left, right) {
+  try {
+    const key = value => {
+      const url = new URL(value);
+      url.hash = ''; url.searchParams.delete('dsource');
+      return url.href;
+    };
+    return key(left) === key(right);
+  } catch { return false; }
+}
+
+// The account panel can render yesterday's counter before its asynchronous update.
+// Require two matching samples for a positive decision, with a bounded wait for missing data.
+async function readSettledQuota(page) {
+  await page.waitForLoadState('load', { timeout: 10000 });
+  const start = Date.now();
+  let previous;
+  for (;;) {
+    const text = await page.evaluate(extractDownloadLimitNotice);
+    const quota = dailyQuotaFromText(text);
+    const exhausted = downloadLimitFromText(text);
+    const elapsed = Date.now() - start;
+    if (quota && previous?.used === quota.used && previous.limit === quota.limit &&
+        elapsed >= (exhausted ? 2000 : 1000)) return { quota, exhausted };
+    if (exhausted && !exhausted.quota) return { quota, exhausted };
+    if (elapsed >= 8000) return { quota: null, exhausted };
+    previous = quota;
+    await page.waitForTimeout(500);
+  }
+}
+
+async function needsLogin(page) {
+  return /\/(?:login|signin|auth)(?:[/?#]|$)/i.test(page.url()) ||
+    await page.locator('form[action*="login"] input[type="password"], form[action*="signin"] input[type="password"]').count() > 0;
+}
+
 export class LibraryProvider {
-  constructor({ getSettings, dataDir, demo, headless = false }) { Object.assign(this, { getSettings, dataDir, demo, headless }); this.context = null; this.launching = null; this.active = 0; this.recoveryPage = null; this.browserName = ''; this.sessionMessage = ''; this.pageCreation = Promise.resolve(); this.browserTransferQueue = Promise.resolve(); this.chromeTransfers = new TaskLimiter(() => Math.min(2, this.getSettings().downloadConcurrency || 1)); this.booklistRetryDelays = [1500, 3000, 6000, 10000, 15000]; this.visible = false; this.visibleBounds = null; }
+  quotaPages = new WeakMap();
+
+  constructor({ getSettings, dataDir, demo, headless = false }) { Object.assign(this, { getSettings, dataDir, demo, headless }); this.context = null; this.launching = null; this.active = 0; this.recoveryPage = null; this.browserName = ''; this.sessionMessage = ''; this.pageCreation = Promise.resolve(); this.browserTransferQueue = Promise.resolve(); this.chromeTransfers = new TaskLimiter(() => Math.min(2, this.getSettings().downloadConcurrency || 1)); this.visible = false; this.visibleBounds = null; }
 
   async runBrowserTransfer(task, signal) {
     if (signal?.aborted) throw new Error('已取消');
@@ -49,6 +88,7 @@ export class LibraryProvider {
 
   transferHttp(options) { return downloadHttp(options); }
   runChromeTransfer(task, signal) { return this.chromeTransfers.run(task, signal); }
+  canReuseDownloadPage(url) { return !!this.recoveryPage && !this.recoveryPage.isClosed() && sameBookPage(this.recoveryPage.url(), url); }
 
   backgroundMode() { return !this.headless && (this.getSettings().browserMode || 'background') === 'background'; }
 
@@ -112,14 +152,16 @@ export class LibraryProvider {
     if (this.context && interactive && this.active && !this.visible) throw new Error('正在搜索或下载，请等待完成后打开登录浏览器');
     if (this.context) return this.context;
     this.launching = (async () => {
+      this.lastKnownQuotaLimit = null;
       const selected = await resolveBrowser(this.getSettings().browser || 'chrome');
       const background = this.backgroundMode() && !interactive;
-      this.context = await chromium.launchPersistentContext(path.join(this.dataDir, selected.profile), { executablePath: selected.executablePath, headless: this.headless, args: background ? ['--start-minimized', '--window-position=-32000,-32000', '--window-size=1280,900', '--no-first-run', '--no-default-browser-check'] : [], acceptDownloads: true, downloadsPath: path.join(this.dataDir, 'transfers'), viewport: { width: 1280, height: 900 }, locale: 'zh-CN' });
+      if (this.backgroundMode()) await suppressDownloadBubble(path.join(this.dataDir, selected.profile));
+      this.context = await chromium.launchPersistentContext(path.join(this.dataDir, selected.profile), { executablePath: selected.executablePath, chromiumSandbox: true, headless: this.headless, args: background ? ['--start-minimized', '--window-position=-32000,-32000', '--window-size=1280,900', '--no-first-run', '--no-default-browser-check'] : [], acceptDownloads: true, downloadsPath: path.join(this.dataDir, 'transfers'), viewport: { width: 1280, height: 900 }, locale: 'zh-CN' });
       this.browserName = selected.name;
       this.visible = !background && !this.headless;
       this.sessionMessage = background ? `${selected.name} 正在后台运行；搜索、书单读取和下载不会主动弹出窗口。` : '浏览器已打开；请在独立窗口中登录，搜索和下载将共用此会话。';
       const context = this.context;
-      context.on('close', () => { if (this.context === context) { this.context = null; this.recoveryPage = null; this.sessionMessage = '浏览器已关闭，登录状态保存在本机。'; } });
+      context.on('close', () => { if (this.context === context) { this.context = null; this.recoveryPage = null; this.booklistRecovery = null; this.booklistVerificationUrl = null; this.sessionMessage = '浏览器已关闭，登录状态保存在本机。'; } });
       if (background) await this.hideWindow(context.pages()[0]);
       return context;
     })();
@@ -131,6 +173,10 @@ export class LibraryProvider {
     const context = await this.browser(true);
     const existing = this.recoveryPage && !this.recoveryPage.isClosed() ? this.recoveryPage : context.pages().find(p => p.url().startsWith(this.getSettings().site));
     const page = existing || context.pages()[0] || await context.newPage();
+    if (page === this.booklistRecovery?.page && this.booklistVerificationUrl) {
+      await page.goto(this.booklistVerificationUrl, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+      this.booklistVerificationUrl = null;
+    }
     if (!existing) await page.goto(this.getSettings().site, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await this.showWindow(page);
     await page.bringToFront();
@@ -173,23 +219,77 @@ export class LibraryProvider {
       signal?.addEventListener('abort', abort, { once: true });
       if (signal?.aborted) throw new Error('额度检查已停止');
       await page.setExtraHTTPHeaders({ 'Cache-Control': 'no-cache' });
-      const response = await page.goto(this.getSettings().site, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      if (!response?.ok()) return { available: false, message: '网站暂时无法访问，保持暂停' };
-      if (new URL(page.url()).origin !== new URL(this.getSettings().site).origin) return { available: false, message: '网站跳转到其他站点，未确认额度恢复，保持暂停' };
-      await this.checkPage(page);
-      if (/\/(?:login|signin|auth)(?:[/?#]|$)/i.test(page.url())) return { available: false, message: '需要重新登录，保持暂停' };
-      if (await page.locator('form[action*="login"] input[type="password"], form[action*="signin"] input[type="password"]').count()) return { available: false, message: '需要重新登录，保持暂停' };
-      await page.waitForFunction(() => /(?:每日限额|每日下载(?:限额|次数)|daily(?:\s+downloads?)?\s+limit)/i.test(document.body?.textContent || ''), undefined, { timeout: 8000 }).catch(() => {});
-      const text = await page.evaluate(extractDownloadLimitNotice);
-      const quota = dailyQuotaFromText(text);
-      if (signal?.aborted) throw new Error('额度检查已停止');
-      if (downloadLimitFromText(text)) return { available: false, quota, message: '每日下载额度仍已用完，继续等待' };
-      return { available: !!quota && quota.used < quota.limit, quota, message: quota ? '已读取每日下载额度' : '未读到明确的每日额度，保持暂停；请检查登录或验证状态' };
+      const site = this.getSettings().site;
+      const options = { waitUntil: 'domcontentloaded', timeout: 30000 };
+      const checkDocument = async () => {
+        if (signal?.aborted) throw new Error('额度检查已停止');
+        if (new URL(page.url()).origin !== new URL(site).origin) return '网站跳转到其他站点，未确认额度恢复，保持暂停';
+        await this.checkPage(page);
+        if (await needsLogin(page)) return '需要重新登录，保持暂停';
+      };
+      for (const refreshed of [false, true]) {
+        const response = refreshed ? await page.reload(options) : await page.goto(site, options);
+        if (!response?.ok()) return { available: false, refreshed, message: '网站暂时无法访问，保持暂停' };
+        const problem = await checkDocument();
+        if (problem) return { available: false, refreshed, message: problem };
+        const { quota, exhausted } = await readSettledQuota(page);
+        const lateProblem = await checkDocument();
+        if (lateProblem) return { available: false, refreshed, message: lateProblem };
+        // Revalidate a stale full counter once. Never refresh a challenge or an explicit refusal.
+        if (!refreshed && exhausted?.quota && quota && quota.used >= quota.limit) continue;
+        if (exhausted) return { available: false, refreshed, quota, message: '每日下载额度仍已用完，继续等待' };
+        return { available: !!quota && quota.used < quota.limit, refreshed, quota, message: quota ? '已读取每日下载额度' : '未读到明确的每日额度，保持暂停；请检查登录或验证状态' };
+      }
     } finally { signal?.removeEventListener('abort', abort); await closePage(page); this.active--; }
+  }
+
+  async checkSiteAccess({ url, quotaLimit, signal } = {}) {
+    if (this.demo) return { available: false, message: '演示模式不检查真实网站' };
+    const target = new URL(url);
+    if (target.origin !== new URL(this.getSettings().site).origin || !/^\/book\//.test(target.pathname) || target.username || target.password) throw new Error('访问检查必须使用当前站点的书籍页面');
+    if (signal?.aborted) throw new Error('访问检查已停止');
+    const context = await this.browser(); this.active++;
+    let page, retained = false;
+    const abort = () => { void closePage(page); };
+    const cancelDownload = download => { void download.cancel().catch(() => {}); };
+    try {
+      page = await this.operationPage(context);
+      page.on('download', cancelDownload);
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) throw new Error('访问检查已停止');
+      await page.setExtraHTTPHeaders({ 'Cache-Control': 'no-cache' });
+      const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await this.checkPage(page);
+      if (await needsLogin(page)) {
+        throw Object.assign(new Error('网站要求登录，请在登录浏览器中处理后手动继续。'), { code: 'LOGIN_REQUIRED', needsUser: true });
+      }
+      if (!response?.ok() || !sameBookPage(page.url(), url)) return { available: false, message: '网站响应或跳转异常，保持暂停' };
+      await findDownloadButton(page, { timeoutMs: 5000, checkAccess: () => this.checkPage(page) });
+      const quota = dailyQuotaFromText(await page.evaluate(extractDownloadLimitNotice));
+      if (signal?.aborted) throw new Error('访问检查已停止');
+      if (!quota) return { available: false, message: '未读到明确的账号额度，保持暂停' };
+      if (quota.used >= quota.limit) return { available: false, message: '网站可访问，但每日下载额度已满，保持暂停' };
+      if (!Number.isInteger(quotaLimit) || quotaLimit <= 0) {
+        this.recoveryPage = page; retained = true;
+        return { available: false, baselineCandidate: true, quota, message: '已读到正常书籍页面和可用额度，可建立基准并在本次检查继续' };
+      }
+      if (quota.limit !== quotaLimit) return { available: false, message: '账号限额与受限前不同，可能已退出登录，保持暂停' };
+      // Reuse this confirmed normal document for the first resumed book.
+      this.recoveryPage = page; retained = true;
+      return { available: true, quota, message: '已确认正常书籍页面和原账号可用额度' };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (['SITE_VERIFICATION_REQUIRED', 'LOGIN_REQUIRED'].includes(error.code)) retained = await this.holdForUser(page, error);
+      return { available: false, code: error.code, message: error.message };
+    } finally {
+      signal?.removeEventListener('abort', abort); page?.off('download', cancelDownload);
+      if (!retained) await closePage(page); this.active--;
+    }
   }
 
   async holdForUser(page, error) {
     if (!error.needsUser || !page || page.isClosed()) return false;
+    if (error.code === 'DOWNLOAD_QUOTA_EXHAUSTED') this.quotaPages.set(page, error);
     this.recoveryPage = page;
     if (this.backgroundMode()) {
       this.sessionMessage = `${error.message} 浏览器仍保持在后台，请点击“打开登录浏览器”处理。`;
@@ -199,6 +299,24 @@ export class LibraryProvider {
       await page.bringToFront().catch(() => {});
     }
     return true;
+  }
+
+  async resetBooklistRecovery() {
+    const held = this.booklistRecovery;
+    this.booklistRecovery = null; this.booklistVerificationUrl = null;
+    if (this.recoveryPage === held?.page) this.recoveryPage = null;
+    await closePage(held?.page);
+  }
+
+  async booklistVerificationState(url) {
+    const held = this.booklistRecovery;
+    if (held?.url !== url || held.page.isClosed()) return { available: false, missing: true };
+    if (this.booklistVerificationUrl) return { available: false };
+    try {
+      await this.checkPage(held.page);
+      const actual = new URL(held.page.url()), expected = new URL(url);
+      return { available: actual.origin === expected.origin && actual.pathname === expected.pathname && await held.page.locator('.booklist-main .readlist-view').count() > 0 };
+    } catch { return { available: false }; }
   }
 
   async search(query, filters, pageNumber = 1) {
@@ -232,147 +350,18 @@ export class LibraryProvider {
     finally { this.active--; if (!retained) await closePage(page); }
   }
 
-  async importBooklist(value, { signal, onProgress }) {
+  async importBooklist(value, { signal, onProgress, resume }) {
     const url = validateBooklistUrl(value, this.getSettings().site);
     if (this.demo) {
       const books = demoBooks(this.getSettings().site);
       const slug = decodeURIComponent(new URL(url).pathname.split('/').filter(Boolean).at(-1) || '').replace(/\.html?$/i, '');
       const title = slug || '演示网站书单';
-      onProgress({ title, books, pages: 1 }); return { title, books, pages: 1 };
+      await onProgress({ title, books, pages: 1 }); return { title, books, pages: 1, checkpoint: null };
     }
-    const context = await this.browser(); this.active++;
-    let page, retained = false;
-    const stop = () => { void closePage(page); };
-    signal.addEventListener('abort', stop, { once: true });
-    const all = new Map(); let title = '网站书单', pages = 0, pageDepth = 1, apiCursor = null, finishedAfterDom = false, sourceTotal = null;
-    const complete = () => ({ title: title.trim(), books: [...all.values()], pages, sourceTotal,
-      warning: sourceTotal !== null && sourceTotal !== all.size ? `网站标示 ${sourceTotal} 条，实际返回 ${all.size} 本。已读取至分页末尾；数量差异来自网站返回结果，不能保证未返回的条目可访问。` : '' });
-    const recoveryAttempts = new Map();
-    try {
-      if (signal.aborted) throw new Error('已停止读取书单');
-      page = await this.operationPage(context);
-      let response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      await this.checkPage(page);
-      if (new URL(page.url()).pathname !== new URL(url).pathname) throw new Error('书单页面发生跳转，请确认书单可访问并已登录');
-      const booklistRoot = page.locator('.booklist-main .readlist-view').first();
-      if (response && !response.ok()) {
-        // The site sometimes returns 503 while still rendering a complete, usable booklist page.
-        const usable = await booklistRoot.waitFor({ state: 'attached', timeout: 3000 }).then(() => true).catch(() => false);
-        if (!usable) throw new Error(`书单返回 HTTP ${response.status()}，请检查网站连接${[401, 403].includes(response.status()) ? '及访问权限' : '，稍后可重试读取'}`);
-      }
-      await booklistRoot.waitFor({ state: 'attached', timeout: 12000 });
-      await page.waitForLoadState('load', { timeout: 10000 }).catch(() => {});
-      title = await page.locator('.booklist-header__title-value').first().textContent().catch(() => null) || (await page.title()).split(/—|\|/)[0].trim();
-      const listId = new URL(url).pathname.split('/')[2];
-      booklistLoop: for (let round = 0; round < 1500; round++) {
-        if (signal.aborted) throw new Error('已停止读取书单');
-        await this.checkPage(page);
-        const result = await page.evaluate(extractBooksDom, { booklist: true });
-        for (const book of result.books) {
-          const bookUrl = new URL(book.url);
-          if (bookUrl.origin !== new URL(url).origin || !/^\/book\//.test(bookUrl.pathname)) continue;
-          book.id = bookUrl.pathname; all.set(book.id, book);
-        }
-        pages = Math.max(pages, pageDepth);
-        onProgress({ title: title.trim(), books: [...all.values()], pages });
-        if (all.size >= 5000) throw new Error('书单已读取 5000 本，达到单次上限；可下载已读取部分');
-        if (finishedAfterDom) return complete();
-        const more = page.locator('.booklist-main .page-load-more').first();
-        if (!apiCursor) {
-          if (!await more.count()) return complete();
-          if (!await more.isVisible()) await more.waitFor({ state: 'visible', timeout: 2000 }).catch(() => {});
-          if (!await more.isVisible()) return complete();
-        }
-        const before = (await page.evaluate(booklistPageState)).count;
-        let loaded, loadError;
-        try {
-          if (apiCursor) {
-            const raw = await page.evaluate(fetchBooklistApiPage, { ...apiCursor, timeoutMs: this.booklistPageTimeoutMs || 30000 });
-            loaded = { ok: () => raw.status >= 200 && raw.status < 300, status: () => raw.status, text: async () => raw.text, url: () => apiCursor.url };
-          } else {
-            const pending = page.waitForResponse(r => new URL(r.url()).pathname.startsWith(`/papi/booklist/${listId}/get-books/`), { timeout: 25000 });
-            [loaded] = await Promise.all([pending, more.click({ timeout: 10000 })]);
-          }
-          if (loaded.ok()) {
-            const responseText = await readBooklistResponse(loaded, this.booklistPageTimeoutMs || 30000);
-            const info = booklistResponseInfo(responseText);
-            if (process.env.BOOKLIST_DIAGNOSTICS === '1') console.log('BOOKLIST_RESPONSE', JSON.stringify({ before, books: all.size, info, shape: booklistResponseDiagnostic(responseText) }));
-            if (info.error) throw new Error(`分页接口返回错误：${info.error}，已保留读取结果`);
-            if (info.pagination?.totalItems !== null && info.pagination?.totalItems !== undefined) sourceTotal = info.pagination.totalItems;
-            if (apiCursor && info.pagination?.current !== apiCursor.page) throw new Error('分页接口未推进到指定页，已保留读取结果');
-            if (info.emptyEnd) { pages = Math.max(pages, info.pagination?.current || pages); return complete(); }
-            if (apiCursor || info.emptyPage) {
-              if (!info.pagination || (!info.pagination.lastPage && !info.pagination.nextPage)) throw new Error('后续分页缺少有效的页码信息，已保留读取结果');
-              const records = booklistApiRecords(responseText, url);
-              const htmlBooks = records.html ? (await page.evaluate(extractBooksDom, { html: records.html })).books : [];
-              const returnedBooks = [...records.books, ...htmlBooks];
-              if (returnedBooks.length !== records.expected) throw new Error('后续分页的部分书籍无法识别，已保留读取结果');
-              for (const book of returnedBooks) {
-                const bookUrl = new URL(book.url);
-                if (bookUrl.origin !== new URL(url).origin || !/^\/book\//.test(bookUrl.pathname)) throw new Error('后续分页返回了无效书籍链接，已保留读取结果');
-                book.id = bookUrl.pathname; all.set(book.id, book);
-              }
-              if (all.size >= 5000) throw new Error('书单已读取 5000 本，达到单次上限；可下载已读取部分');
-              pages = Math.max(pages, info.pagination.current); pageDepth = info.pagination.current;
-              if (info.pagination.lastPage) return complete();
-              const request = apiCursor || { method: loaded.request().method(), body: loaded.request().postData(), headers: await loaded.request().allHeaders() };
-              apiCursor = booklistApiCursor(loaded.url(), request, info.pagination.current, info.pagination.nextPage);
-              await page.waitForTimeout(this.headless ? 0 : 600);
-              continue booklistLoop;
-            }
-            try {
-              await page.waitForFunction(booklistPageState, { before, requireGrowth: info.requireGrowth }, { timeout: this.booklistPageTimeoutMs || 30000 });
-            } catch (error) {
-              if (error.name !== 'TimeoutError') throw error;
-              if (process.env.BOOKLIST_DIAGNOSTICS === '1') console.log('BOOKLIST_DOM_TIMEOUT', JSON.stringify(await page.evaluate(booklistDomDiagnostic).catch(() => null)));
-              throw Object.assign(new Error('分页响应已收到，但书籍内容未正常更新，已保留读取结果'), { code: 'BOOKLIST_PAGE_TIMEOUT' });
-            }
-            finishedAfterDom = Boolean(info.pagination?.lastPage);
-          }
-        } catch (error) { loadError = error; }
-        if (loadError || !loaded?.ok()) {
-          const status = loaded?.status();
-          const transient = (status >= 300 && status <= 399)
-            || [408, 425, 429].includes(status)
-            || (status >= 500 && status <= 599)
-            || loadError?.code === 'BOOKLIST_PAGE_TIMEOUT'
-            || /Timeout/i.test(loadError?.name || loadError?.message || '');
-          const checkpoint = `${all.size}:${pageDepth}`;
-          const attempt = recoveryAttempts.get(checkpoint) || 0;
-          if (!transient || attempt >= this.booklistRetryDelays.length) {
-            if (loadError) throw loadError;
-            if (status) throw new Error(`加载后续书籍失败（HTTP ${status}），已保留读取结果`);
-            throw loadError || new Error('加载后续书籍失败，已保留读取结果');
-          }
-          recoveryAttempts.set(checkpoint, attempt + 1);
-          const delay = this.booklistRetryDelays[attempt];
-          const reason = loadError?.code === 'BOOKLIST_PAGE_TIMEOUT' ? '分页页面更新超时' : status ? `HTTP ${status}` : '分页请求超时';
-          onProgress({
-            title: title.trim(),
-            books: [...all.values()],
-            pages,
-            message: `网站暂时出现${reason}，${Math.ceil(delay / 1000)} 秒后重新载入并续读（${attempt + 1}/${this.booklistRetryDelays.length}）…`,
-          });
-          await page.waitForTimeout(delay);
-          if (signal.aborted) throw new Error('已停止读取书单');
-          response = await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
-          await this.checkPage(page);
-          await booklistRoot.waitFor({ state: 'attached', timeout: 12000 });
-          await page.waitForLoadState('load', { timeout: 10000 }).catch(() => {});
-          pageDepth = 1; apiCursor = null; finishedAfterDom = false;
-          continue booklistLoop;
-        }
-        pageDepth++;
-        await new Promise(resolve => setTimeout(resolve, this.headless ? 0 : 600));
-      }
-      throw new Error('书单加载次数达到上限，已保留读取结果');
-    } catch (error) {
-      if (signal.aborted) throw new Error('已停止读取书单');
-      retained = await this.holdForUser(page, error); throw error;
-    } finally { signal.removeEventListener('abort', stop); this.active--; if (!retained) await closePage(page); }
+    return importBooklistPages(this, url, { signal, onProgress, resume });
   }
 
-  async download(book, directory, signal, onProgress) {
+  async download(book, directory, signal, onProgress, { resumeProbe = false } = {}) {
     await mkdir(directory, { recursive: true });
     if (signal.aborted) throw new Error('已取消');
     if (!this.demo) {
@@ -396,17 +385,49 @@ export class LibraryProvider {
     signal.addEventListener('abort', cancel, { once: true });
     try {
       if (signal.aborted) throw new Error('已取消');
-      page = await this.operationPage(context);
-      let response = await page.goto(book.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      let response, hold;
+      if (this.canReuseDownloadPage(book.url)) {
+        // Claim synchronously: parallel tasks must not use the same recovered tab.
+        page = this.recoveryPage; this.recoveryPage = null;
+        if (this.backgroundMode()) await this.hideWindow(page);
+        // Keep manually verified documents intact. A quota hold, however, contains a
+        // snapshot of the old allowance even after a separate probe found new quota.
+        hold = this.quotaPages.get(page);
+        if (hold) {
+          this.quotaPages.delete(page);
+          await this.checkPage(page);
+          onProgress('正在刷新书籍页面，核对最新下载额度…');
+          await page.setExtraHTTPHeaders({ 'Cache-Control': 'no-cache' });
+          response = await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
+          await this.checkPage(page);
+        }
+      } else {
+        page = await this.operationPage(context);
+        if (resumeProbe) await page.setExtraHTTPHeaders({ 'Cache-Control': 'no-cache' });
+        response = await page.goto(book.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      }
+      if (response?.status() === 429) throw downloadHttpError(429);
+      if (hold && (!response?.ok() || !sameBookPage(page.url(), book.url))) throw hold;
       const initialLimit = await downloadLimitOnPage(page);
-      if (initialLimit) throw initialLimit;
+      if (hold?.quota || (resumeProbe && response?.ok() && initialLimit?.quota)) {
+        await this.checkPage(page);
+        const { quota, exhausted } = await readSettledQuota(page);
+        await this.checkPage(page);
+        if (await needsLogin(page)) throw Object.assign(new Error('网站要求登录，请在登录浏览器中处理后手动继续。'), { code: 'LOGIN_REQUIRED', needsUser: true });
+        if (exhausted) throw exhausted;
+        if (!quota || !sameBookPage(page.url(), book.url)) throw hold || initialLimit;
+      } else if (initialLimit) throw initialLimit;
       await this.checkPage(page);
       await page.waitForLoadState('load', { timeout: 10000 }).catch(() => {});
-      let button;
-      try { button = await findDownloadButton(page, { timeoutMs: 15000 }); }
-      catch (error) {
+      const checkAccess = async () => {
         const limit = await downloadLimitOnPage(page);
         if (limit) throw limit;
+        await this.checkPage(page);
+      };
+      let button;
+      try { button = await findDownloadButton(page, { timeoutMs: 15000, checkAccess }); }
+      catch (error) {
+        if (error.needsUser || error.code) throw error;
         if (response?.status() !== 503) throw error;
         await page.waitForTimeout(1500);
         response = await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -414,10 +435,12 @@ export class LibraryProvider {
         if (refreshedLimit) throw refreshedLimit;
         await this.checkPage(page);
         await page.waitForLoadState('load', { timeout: 10000 }).catch(() => {});
-        button = await findDownloadButton(page, { timeoutMs: 15000 });
+        button = await findDownloadButton(page, { timeoutMs: 15000, checkAccess });
       }
       // Start download-response monitoring only after the usable detail page is ready.
       // The site may render a valid detail page with an anomalous HTTP 503 status.
+      const observedQuota = dailyQuotaFromText(await page.evaluate(extractDownloadLimitNotice));
+      if (observedQuota?.limit) this.lastKnownQuotaLimit = observedQuota.limit;
       const requestHeaders = {
         'user-agent': await page.evaluate(() => navigator.userAgent),
         'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -443,7 +466,13 @@ export class LibraryProvider {
         if (signal.aborted) throw new Error('已取消');
         const limit = await downloadLimitOnPage(page);
         if (limit) throw limit;
-        watch = watchDownload(context, page, { ...this.downloadTimeouts, checkLimit: tab => downloadLimitOnPage(tab, { allowCounter: false }) });
+        watch = watchDownload(context, page, { ...this.downloadTimeouts, checkLimit: async tab => {
+          const limit = await downloadLimitOnPage(tab, { allowCounter: false });
+          if (limit) return limit;
+          try { await this.checkPage(tab); }
+          catch (error) { if (error.needsUser) return error; throw error; }
+          return null;
+        } });
         // Directory-wide file polling cannot associate a GUID with this book.
         // In particular, a late download from a timed-out attempt can otherwise
         // make a new request incorrectly display "saving" and someone else's bytes.
@@ -510,11 +539,18 @@ export class LibraryProvider {
       onProgress(completed);
       return { filename, bytes: info.size };
     } catch (error) {
-      const failure = watch?.error || error;
+      let failure = watch?.error || error;
+      if (/net::ERR_TOO_MANY_REDIRECTS\b/.test(failure.message)) {
+        failure = Object.assign(new Error('网站出现重复跳转，无法打开下载页面。请点击“打开登录浏览器”检查网站提示，确认访问恢复后再继续下载。'), { code: 'SITE_ACCESS_DENIED', needsUser: true });
+      }
       await download?.cancel().catch(() => {});
       await saveTask?.catch(() => {});
       if (savedPath) await unlink(savedPath).catch(() => {});
       if (signal.aborted) throw new Error('已取消');
+      if (!failure.needsUser && page && !page.isClosed()) {
+        try { await this.checkPage(page); }
+        catch (accessError) { if (accessError.needsUser) failure = accessError; }
+      }
       if (/Target page, context or browser has been closed/.test(failure.message)) {
         const phase = chromeFallback ? 'Chrome 兜底传输' : '下载页面处理';
         throw new Error(`${phase}期间页面意外关闭，文件未保存（原始错误：${failure.message}）。请重新打开登录浏览器后重试。`);
@@ -525,5 +561,5 @@ export class LibraryProvider {
     } finally { if (directRoute) await page?.unroute('**/*', directRoute).catch(() => {}); await watch?.dispose(); signal.removeEventListener('abort', cancel); this.active--; if (!retained) await closePage(page); }
   }
 
-  async close() { await this.context?.close(); this.context = null; }
+  async close() { await this.context?.close(); this.context = null; this.lastKnownQuotaLimit = null; }
 }

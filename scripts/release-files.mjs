@@ -7,7 +7,7 @@ export const releaseEntries = [
   'THIRD_PARTY_NOTICES.md', 'package.json', 'package-lock.json', 'start.bat',
   '.github', 'src', 'public', 'scripts', 'test', 'examples', 'docs',
 ];
-const blockedNames = new Set(['.git', '.data', '.local', 'node_modules', 'downloads', 'test-results', 'release', '.npmrc', 'cookies', 'login data']);
+const blockedNames = new Set(['.git', '.data', '.local', '.obsidian', 'node_modules', 'downloads', 'test-results', 'release', '.npmrc', 'cookies', 'login data']);
 const allowedExtensions = new Set(['.js', '.mjs', '.json', '.md', '.svg', '.png', '.css', '.html', '.txt', '.csv', '.bat', '.yml', '.yaml']);
 
 export function assertReleasePath(relative) {
@@ -45,6 +45,7 @@ export function textFindings(text) {
     ['literal authorization header', /\bAuthorization\s*[:=]\s*["']?Bearer\s+[A-Za-z0-9._-]{20,}/i],
     ['personal Windows profile path', /\b[A-Z]:[\\/]+Users[\\/]+(?!Public[\\/]|Default[\\/]|<)[^\\/\s"'<>]+/i],
     ['local project path', /\b[A-Z]:[\\/]+Code[\\/]+codex[\\/]/i],
+    ['booklist identifier requiring review', /\/booklist\/\d{5,}\/[\w-]+/i],
   ];
   // Findings contain categories only. Never echo matched secret text.
   return rules.filter(([, pattern]) => pattern.test(text)).map(([name]) => name);

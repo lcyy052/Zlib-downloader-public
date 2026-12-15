@@ -6,7 +6,7 @@ import path from 'node:path';
 import { collectReleaseFiles, auditRelease, assertReleasePath, textFindings, copyRelease } from '../scripts/release-files.mjs';
 
 test('publication paths reject runtime data, credentials, books, archives and traversal', () => {
-  for (const file of ['.data/live/queue.json', '.git/config', '.local/private.md', 'src/.env', 'docs/book.epub', 'docs/book.pdf', 'src/key.pem', 'docs/archive.zip', '../README.md', '/tmp/private.md', 'src/storageState.json', 'node_modules/lib.js']) assert.throws(() => assertReleasePath(file));
+  for (const file of ['.data/live/queue.json', '.git/config', '.local/private.md', '.obsidian/app.json', 'src/.env', 'docs/book.epub', 'docs/book.pdf', 'src/key.pem', 'docs/archive.zip', '../README.md', '/tmp/private.md', 'src/storageState.json', 'node_modules/lib.js']) assert.throws(() => assertReleasePath(file));
   assert.equal(assertReleasePath('.github/workflows/ci.yml'), '.github/workflows/ci.yml');
   assert.equal(assertReleasePath('src\\server.js'), 'src/server.js');
 });
@@ -19,6 +19,8 @@ test('limited credential checks classify findings without returning their values
   assert.ok(textFindings(['https://', 'user:pass', '@example.test/'].join('')).includes('credentials in URL'));
   assert.ok(textFindings(['https://example.test/file?', 'signature=', 'private'].join('')).includes('signed or token-bearing URL'));
   assert.ok(textFindings(['C:', 'Users', 'person', 'project'].join('\\')).includes('personal Windows profile path'));
+  assert.deepEqual(textFindings(['/booklist/', '9876543/example/list.html'].join('')), ['booklist identifier requiring review']);
+  assert.deepEqual(textFindings('/booklist/123/example/list.html'), []);
   assert.equal(JSON.stringify(textFindings(token)).includes(token), false);
   assert.deepEqual(textFindings('normal text with cookie/token field names and .data warnings'), []);
 });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { booklistResponseInfo, readBooklistResponse, booklistResponseDiagnostic, booklistApiCursor, booklistApiRecords } from '../src/booklist-pagination.js';
+import { booklistResponseInfo, readBooklistResponse, booklistResponseDiagnostic, booklistApiCursor, booklistApiRecords, booklistRequestCursor, booklistRetryAt } from '../src/booklist-pagination.js';
 
 test('booklist: only explicit empty end is complete', () => {
   for (const body of ['', '{}', '{"books":[]}', '{"hasMore":false}', '<div>temporary error</div>']) {
@@ -11,6 +11,23 @@ test('booklist: only explicit empty end is complete', () => {
   const lastPage = booklistResponseInfo('{"data":{"books":[{"id":2}],"hasMore":false}}');
   assert.equal(lastPage.emptyEnd, false);
   assert.equal(lastPage.requireGrowth, true);
+});
+
+test('saved pagination requests must belong to the same site and list', () => {
+  const list = 'https://fixture.example/booklist/1/hash/list.html';
+  const cursor = booklistRequestCursor('https://fixture.example/papi/booklist/1/get-books/15', { method: 'POST', body: 'page-size=20', headers: { accept: 'application/json', Cookie: 'secret', Authorization: 'secret' } }, list);
+  assert.equal(cursor.page, 15); assert.deepEqual(cursor.headers, { accept: 'application/json' });
+  assert.equal(cursor.body, 'page-size=20');
+  for (const url of ['https://other.example/papi/booklist/1/get-books/15', 'https://fixture.example/papi/booklist/2/get-books/15', 'https://fixture.example/book/1/hash', 'https://fixture.example/papi/booklist/1/get-books/0']) assert.throws(() => booklistRequestCursor(url, { method: 'GET' }, list));
+  assert.throws(() => booklistRequestCursor(cursor.url, { method: 'DELETE' }, list));
+});
+
+test('Retry-After handles seconds, dates, expired dates and absent headers', () => {
+  const now = Date.parse('2026-12-12T00:00:00Z');
+  assert.equal(Date.parse(booklistRetryAt('120', now)), now + 120000);
+  assert.equal(Date.parse(booklistRetryAt('Sat, 12 Dec 2026 00:03:00 GMT', now)), now + 180000);
+  assert.equal(Date.parse(booklistRetryAt('Fri, 11 Dec 2026 00:00:00 GMT', now)), now);
+  for (const input of [null, '', 'invalid', '-1', '9'.repeat(400)]) assert.equal(Date.parse(booklistRetryAt(input, now)), now + 60000);
 });
 
 test('booklist: returned cards must reach the DOM before a hidden button ends reading', () => {
@@ -24,6 +41,11 @@ test('booklist: logical API errors are not empty completion', () => {
   const info = booklistResponseInfo('{"success":false,"message":"Please log in","data":{"books":[],"hasMore":false}}');
   assert.equal(info.error, 'Please log in');
   assert.equal(info.emptyEnd, false);
+});
+
+test('booklist: truncated JSON is distinguished from a legitimate HTML fragment', () => {
+  assert.equal(booklistResponseInfo('{"books":[').malformedJson, true);
+  assert.equal(booklistResponseInfo('<z-bookcard href="/book/2/hash"></z-bookcard>').malformedJson, false);
 });
 
 test('booklist: response body has a bounded wait', async () => {

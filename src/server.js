@@ -9,11 +9,14 @@ import { DownloadQueue } from './queue.js';
 import { atomicJson, browserMode, downloadConcurrency, downloadDirectoryPath, parseBooklist, filtersFrom, siteUrl, validateBook } from './utils.js';
 import { APP_ID, startLocalServer, openBrowser } from './startup.js';
 import { browserPreference } from './browser-config.js';
-import { validateBooklistUrl } from './booklist.js';
+import { validateBooklistUrl, booklistPageSeconds, assertBooklistResume } from './booklist.js';
 import { randomUUID } from 'node:crypto';
 import { configureDownloadProxy } from './download-proxy.js';
 import { startRuntimeDiagnostics } from './runtime-diagnostics.js';
 import { QuotaRecovery, quotaRecoverySettings } from './quota-recovery.js';
+import { planSettingsUpdate } from './settings-update.js';
+import { AccessRecovery, accessRecoverySettings } from './access-recovery.js';
+import { runBooklistImport } from './booklist-recovery.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const demo = process.argv.includes('--demo');
@@ -33,10 +36,10 @@ async function prepareDownloadDirectory(value) {
   } finally { await unlink(probe).catch(() => {}); }
   return target;
 }
-let settings = { site: 'https://zh.z-library.sk', browser: 'chrome', browserMode: 'background', downloadDirectory: defaultDirectory, downloadConcurrency: 2, ...quotaRecoverySettings() };
+let settings = { site: 'https://zh.z-library.sk', browser: 'chrome', browserMode: 'background', downloadDirectory: defaultDirectory, downloadConcurrency: 2, booklistPageSeconds: 4, ...quotaRecoverySettings(), ...accessRecoverySettings() };
 try {
   const saved = JSON.parse(await readFile(configFile, 'utf8'));
-  settings = { site: siteUrl(saved.site), browser: browserPreference(saved.browser), browserMode: browserMode(saved.browserMode), downloadDirectory: downloadDirectoryPath(saved.downloadDirectory || defaultDirectory), downloadConcurrency: downloadConcurrency(saved.downloadConcurrency), ...quotaRecoverySettings(saved) };
+  settings = { site: siteUrl(saved.site), browser: browserPreference(saved.browser), browserMode: browserMode(saved.browserMode), downloadDirectory: downloadDirectoryPath(saved.downloadDirectory || defaultDirectory), downloadConcurrency: downloadConcurrency(saved.downloadConcurrency), booklistPageSeconds: booklistPageSeconds(saved.booklistPageSeconds), ...quotaRecoverySettings(saved), ...accessRecoverySettings(saved) };
 } catch (e) { if (e.code !== 'ENOENT') throw e; }
 let directory = await prepareDownloadDirectory(settings.downloadDirectory);
 const downloadNetwork = demo ? { active: false, source: 'demo', message: '演示模式无需外部下载网络。' } : await configureDownloadProxy();
@@ -51,9 +54,10 @@ function queueChanged() {
   queueEventTimer = setTimeout(() => { queueEventTimer = null; broadcast('queue', queue.snapshot()); }, 150);
   queueEventTimer.unref();
 }
-const queue = new DownloadQueue({ file: path.join(dataDir, 'queue.json'), provider, directory, concurrency: settings.downloadConcurrency, delayMs: demo ? 150 : 2500, onChange: queueChanged });
+const queue = new DownloadQueue({ file: path.join(dataDir, 'queue.json'), provider, directory, concurrency: settings.downloadConcurrency, delayMs: demo ? 150 : 2500, onChange: queueChanged, onEvent: (event, details) => diagnostics.record(event, details) });
 await queue.init();
-const quotaRecovery = new QuotaRecovery({ queue, provider, getSettings: () => settings, onChange: queueChanged });
+const quotaRecovery = new QuotaRecovery({ queue, provider, getSettings: () => settings, onChange: queueChanged, onEvent: (event, details) => diagnostics.record(event, details) });
+const accessRecovery = new AccessRecovery({ queue, provider, getSettings: () => settings, onChange: queueChanged, onEvent: (event, details) => diagnostics.record(event, details) });
 let matching = null;
 const websiteBooklistFile = path.join(dataDir, 'website-booklist.json');
 let websiteBooklist = null, importController = null, importTask = null;
@@ -88,20 +92,26 @@ async function runMatching(job) {
   } finally { job.running = false; }
 }
 
-async function importWebsiteBooklist(job, controller) {
+async function importWebsiteBooklist(job, controller, resume) {
   try {
-    const result = await provider.importBooklist(job.url, { signal: controller.signal, onProgress: update => {
-      Object.assign(job, update, { message: update.message || `已读取 ${update.books.length} 本，正在加载后续书籍…` });
-      broadcast('booklist', job);
-    } });
-    Object.assign(job, result, { complete: true, message: `书单读取完成，共 ${result.books.length} 本` });
-  } catch (error) { job.error = error.message; job.message = error.message; }
-  finally {
-    job.running = false;
-    try { await atomicJson(websiteBooklistFile, job); } catch (error) { job.error = `保存书单失败：${error.message}`; }
-    broadcast('booklist', job);
+    await runBooklistImport({ job, provider, signal: controller.signal, resume,
+      persist: snapshot => atomicJson(websiteBooklistFile, snapshot),
+      onChange: value => broadcast('booklist', value),
+      onEvent: (event, details) => diagnostics.record(event, details),
+    });
+  } finally {
     if (importController === controller) importController = null;
   }
+}
+
+function startBooklistImport(job, resume) {
+  websiteBooklist = job;
+  importController = new AbortController();
+  importTask = importWebsiteBooklist(job, importController, resume).catch(error => {
+    job.running = false; job.error = error.message;
+    job.recovery = { automatic: false, state: 'failed', nextRetryAt: null };
+    broadcast('booklist', job);
+  });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -150,6 +160,12 @@ const server = http.createServer(async (req, res) => {
           settings = updated; quotaRecovery.configure();
           return json(res, 200, { settings, quotaRecovery: quotaRecovery.snapshot() });
         }
+        case '/api/access-recovery': {
+          const updated = { ...settings, ...accessRecoverySettings(input) };
+          await atomicJson(configFile, updated);
+          settings = updated; accessRecovery.configure();
+          return json(res, 200, { settings, accessRecovery: accessRecovery.snapshot() });
+        }
         case '/api/quota-recovery/wait': {
           if (!queue.paused || queue.busy || provider.active || provider.launching) throw new Error('请先暂停下载并等待当前操作结束');
           const version = queue.controlVersion;
@@ -162,27 +178,30 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { settings, queue: queue.snapshot() });
         }
         case '/api/settings': {
-          if (queue.busy || provider.active || matching?.running || websiteBooklist?.running || provider.launching) throw new Error('请等待当前搜索、书单读取或下载结束后修改设置');
-          if (queue.jobs.some(j => j.status === 'queued')) throw new Error('请先完成或取消待下载任务，再修改设置');
-          const site = siteUrl(input.site);
-          const browser = browserPreference(input.browser ?? settings.browser);
-          const mode = browserMode(input.browserMode ?? settings.browserMode);
-          const concurrency = downloadConcurrency(input.downloadConcurrency ?? settings.downloadConcurrency);
-          const downloadDirectory = await prepareDownloadDirectory(input.downloadDirectory ?? settings.downloadDirectory);
+          const plan = planSettingsUpdate(settings, input, {
+            busy: Boolean(queue.busy || provider.active || matching?.running || websiteBooklist?.running || provider.launching),
+            queued: queue.jobs.some(j => j.status === 'queued'),
+          });
+          if (plan.concurrencyOnly) {
+            await atomicJson(configFile, plan.updated);
+            settings = plan.updated; queue.setConcurrency(settings.downloadConcurrency); queueChanged();
+            return json(res, 200, { settings, siteChanged: false, message: '设置已保存，同时下载数与书单翻页间隔已更新；队列暂停状态保持不变。' });
+          }
+          const downloadDirectory = await prepareDownloadDirectory(plan.updated.downloadDirectory);
           await provider.close();
-          const updated = { ...settings, site, browser, browserMode: mode, downloadDirectory, downloadConcurrency: concurrency };
+          const updated = { ...plan.updated, downloadDirectory };
           await atomicJson(configFile, updated);
-          settings = updated; directory = downloadDirectory; queue.setDirectory(directory); queue.setConcurrency(concurrency);
+          settings = updated; directory = downloadDirectory; queue.setDirectory(directory); queue.setConcurrency(settings.downloadConcurrency);
           quotaRecovery.configure();
-          return json(res, 200, { settings });
+          return json(res, 200, { settings, siteChanged: plan.siteChanged, message: '设置已保存；浏览器设置已更新，需要时请重新打开登录浏览器。' });
         }
         case '/api/queue/add': {
           if (!Array.isArray(input.books) || !input.books.length || input.books.length > 200) throw new Error('每次请选择 1–200 本书');
           return json(res, 200, await queue.add(input.books.map(b => validateBook(b, settings.site))));
         }
         case '/api/queue/action': {
-          if (!['pause', 'resume', 'clear', 'clear-selected', 'cancel', 'retry', 'batch-pause', 'batch-resume', 'batch-cancel', 'batch-delete', 'batch-delete-selected'].includes(input.action)) throw new Error('无效的队列操作');
-          await queue.action(input.action, input.id, input.ids); return json(res, 200, queue.snapshot());
+          if (!['pause', 'resume', 'clear', 'clear-selected', 'cancel', 'retry', 'batch-pause', 'batch-resume', 'batch-retry-failed', 'batch-cancel', 'batch-delete', 'batch-delete-selected'].includes(input.action)) throw new Error('无效的队列操作');
+          await queue.action(input.action, input.id, input.ids); accessRecovery.tick(); return json(res, 200, queue.snapshot());
         }
         case '/api/shutdown': {
           json(res, 200, { message: '程序已安全退出。任务记录和下载进度已经保存，需要使用时请重新运行 start.bat。' });
@@ -191,16 +210,20 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         case '/api/booklist/parse': return json(res, 200, { entries: parseBooklist(input.text || '') });
-        case '/api/booklist/import': {
+        case '/api/booklist/import':
+        case '/api/booklist/import-resume': {
           if (websiteBooklist?.running) throw new Error('已有网站书单正在读取');
-          const url = validateBooklistUrl(input.url, settings.site);
-          const job = { id: randomUUID(), url, title: '正在读取网站书单', running: true, complete: false, books: [], pages: 0, message: '正在打开书单页面…', createdAt: new Date().toISOString() };
-          websiteBooklist = job;
-          importController = new AbortController();
-          importTask = importWebsiteBooklist(job, importController).catch(error => { job.running = false; job.error = error.message; broadcast('booklist', job); });
+          if (Date.parse(websiteBooklist?.checkpoint?.retryAt) > Date.now()) throw new Error(`网站要求等待，请在 ${new Date(websiteBooklist.checkpoint.retryAt).toLocaleString('zh-CN')} 后继续读取书单`);
+          const continuing = url.pathname === '/api/booklist/import-resume';
+          if (continuing && input.booklistId !== websiteBooklist?.id) throw new Error('书单已更新，请刷新页面后重试');
+          const resume = continuing ? structuredClone(assertBooklistResume(websiteBooklist, settings.site)) : null;
+          const listUrl = validateBooklistUrl(continuing ? resume.url : input.url, settings.site);
+          if (!continuing && websiteBooklist?.url === listUrl && !websiteBooklist.complete && websiteBooklist.checkpoint) throw new Error('此书单已有读取断点，请点击“继续读取书单”');
+          const job = resume ? { ...resume, running: true, error: '', warning: '', message: '正在恢复书单读取…' } : { id: randomUUID(), url: listUrl, title: '正在读取网站书单', running: true, complete: false, books: [], pages: 0, message: '正在打开书单页面…', createdAt: new Date().toISOString() };
+          startBooklistImport(job, resume);
           return json(res, 200, job);
         }
-        case '/api/booklist/import-stop': importController?.abort(); return json(res, 200, { message: '正在停止书单读取，已读取的书籍会保留' });
+        case '/api/booklist/import-stop': importController?.abort(Object.assign(new Error('用户停止书单读取'), { code: 'BOOKLIST_STOPPED' })); return json(res, 200, { message: '正在停止书单读取和自动恢复，已读取的书籍会保留' });
         case '/api/booklist/download': {
           if (!websiteBooklist || websiteBooklist.running) throw new Error('请先读取书单，或停止读取后再下载');
           if (input.booklistId !== websiteBooklist.id) throw new Error('书单已更新，请刷新页面后重试');
@@ -245,7 +268,20 @@ try {
   port = started.port;
   origin = `http://127.0.0.1:${port}`;
   diagnostics.record(started.reused ? 'reused' : 'ready', { port });
-  if (!started.reused) quotaRecovery.start();
+  if (!started.reused) {
+    quotaRecovery.start(); accessRecovery.start();
+    if (websiteBooklist?.recovery?.automatic && !websiteBooklist.complete && websiteBooklist.checkpoint) {
+      try {
+        const savedUrl = validateBooklistUrl(websiteBooklist.url, settings.site);
+        if (savedUrl !== websiteBooklist.checkpoint.url) throw new Error('书单断点与站点不一致');
+        const resume = structuredClone(websiteBooklist);
+        startBooklistImport(websiteBooklist, resume);
+      } catch (error) {
+        websiteBooklist.recovery = { automatic: false, state: 'failed', nextRetryAt: null };
+        websiteBooklist.error = error.message;
+      }
+    }
+  }
   if (started.reused) console.log(`\n  本地书房已在运行，直接使用现有服务：${origin}\n`);
   else console.log(`\n  Z-Library 本地书房${demo ? ' · 演示模式' : ''}\n  ${origin}\n  下载目录: ${directory}\n  ${downloadNetwork.message}\n  按 Ctrl+C 停止\n`);
   if (process.env.OPEN_BROWSER === '1') openBrowser(origin);
@@ -255,10 +291,10 @@ async function shutdown(reason) {
   if (stopping) return; stopping = true;
   diagnostics.record('shutdown_requested', { reason });
   if (matching) matching.cancelled = true;
-  importController?.abort();
+  importController?.abort(Object.assign(new Error('程序退出，保留自动续读'), { code: 'APP_SHUTDOWN' }));
   for (const client of clients) client.end();
   server.close();
-  await quotaRecovery.close();
+  await accessRecovery.close(); await quotaRecovery.close();
   await queue.close(); await provider.close(); await importTask; process.exit(0);
 }
 function requestShutdown(reason) {

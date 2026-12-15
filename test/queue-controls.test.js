@@ -42,6 +42,23 @@ test('quota recovery UI shows next check and a manual hold overrides automation'
   assert.match(queueControlState(queue).description, /不会自动恢复/);
 });
 
+test('site access holds explain manual verification rather than quota auto-resume', () => {
+  const queue = { paused: true, jobs: [queued()], autoPause: { kind: 'site-access', message: '请打开登录浏览器完成验证，再继续下载。' }, quotaRecovery: { enabled: true, message: '等待定时检查', nextCheckAt: '2026-10-15T04:00:00.000Z' } };
+  assert.equal(queueControlState(queue).title, '网站访问受阻，已自动暂停');
+  assert.match(queueControlState(queue).description, /打开登录浏览器/);
+  assert.doesNotMatch(queueControlState(queue).description, /定时检查|下次检查/);
+  assert.equal(batchStatus(batch, queue), '等待网站恢复 / 登录验证');
+});
+
+test('access recovery UI shows its own next check and manual pause overrides it', () => {
+  const queue = { paused: true, jobs: [queued()], autoPause: { kind: 'site-access', code: 'SITE_ACCESS_DENIED', message: '网站受限' }, accessRecovery: { enabled: true, message: '等待检查网站', nextCheckAt: '2026-12-10T04:00:00Z' } };
+  assert.match(queueControlState(queue).description, /等待检查网站/);
+  assert.match(queueControlState(queue).description, /下次检查/);
+  queue.autoPause.manual = true;
+  assert.doesNotMatch(queueControlState(queue).description, /下次检查/);
+  assert.match(queueControlState(queue).description, /不会自动恢复/);
+});
+
 test('global pause names the blocking gate rather than generic waiting', () => {
   const queue = { paused: true, jobs: [queued()] };
   assert.equal(queueControlState(queue).title, '总队列已暂停');

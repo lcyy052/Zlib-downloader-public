@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { downloadCandidates } from '../src/download-link.js';
+import { downloadCandidates, findDownloadButton } from '../src/download-link.js';
 const base = 'https://zh.z-library.sk/book/123/hash';
 
 test('excludes the first dlButton when it is the online reader', () => {
@@ -24,4 +24,13 @@ test('excludes disabled, external, reader-labelled and non-HTTP controls', () =>
     { href: 'javascript:download()' },
     { href: '/dl/file', className: 'reader-link addDownloadedBook' }
   ], base), []);
+});
+
+test('a late website challenge takes precedence over a missing download link', async () => {
+  const page = { locator: () => ({ evaluateAll: async () => [] }), url: () => base };
+  const error = Object.assign(new Error('Please verify'), { code: 'SITE_VERIFICATION_REQUIRED', needsUser: true });
+  let checks = 0;
+  await assert.rejects(findDownloadButton(page, { timeoutMs: 0, checkAccess: async () => { checks++; throw error; } }), e => e === error);
+  assert.equal(checks, 1);
+  await assert.rejects(findDownloadButton(page, { timeoutMs: 0, checkAccess: async () => {} }), /未找到可用/);
 });

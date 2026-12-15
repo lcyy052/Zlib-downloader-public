@@ -7,7 +7,8 @@ import path from 'node:path';
 import { LibraryProvider } from '../src/provider.js';
 
 const directory = await mkdtemp(path.join(os.tmpdir(), 'zlib-initiation-'));
-const provider = new LibraryProvider({ getSettings: () => ({ browser: 'chrome' }), dataDir: directory, demo: false, headless: true });
+const background = process.argv.includes('--background');
+const provider = new LibraryProvider({ getSettings: () => ({ browser: 'chrome' }), dataDir: directory, demo: false, headless: !background });
 provider.downloadTimeouts = { startTimeoutMs: 2000, idleTimeoutMs: 1000, totalTimeoutMs: 5000 };
 const payloadFor = kind => Buffer.from(`%PDF-1.7\nLocal fixture ${kind}\n%%EOF`);
 const server = http.createServer((req, res) => {
@@ -16,7 +17,7 @@ const server = http.createServer((req, res) => {
     const attrs = kind === 'blank' ? 'target="_blank"' : kind === 'noopener' ? 'target="_blank" rel="noopener noreferrer"' : '';
     const click = kind.startsWith('script-popup') || kind === 'stalled' ? `onclick="window.open('/intermediate/${kind}');return false"` : '';
     res.setHeader('content-type', 'text/html');
-    return res.end(`<a class="addDownloadedBook" href="/dl/${kind}" ${attrs} ${click}>Download</a>`);
+    return res.end(`<p>0/999 Daily limit</p><a class="addDownloadedBook" href="/dl/${kind}" ${attrs} ${click}>Download</a>`);
   }
   if (req.url.startsWith('/intermediate/')) {
     const kind = req.url.split('/').at(-1);
@@ -32,6 +33,24 @@ const server = http.createServer((req, res) => {
 try {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const context = await provider.browser();
+  const versionPage = await provider.operationPage(context);
+  try {
+    await versionPage.goto('chrome://version/');
+    const version = await versionPage.locator('body').innerText();
+    assert.ok(!/(?:^|\s)--no-sandbox(?:\s|$)/m.test(version), 'The dedicated browser must keep Chromium sandboxing enabled');
+    console.log('PASS Chromium launched without --no-sandbox');
+  } finally { await versionPage.close(); }
+  if (background) {
+    const preferences = JSON.parse(await readFile(path.join(directory, 'browser-profile-chrome/Default/Preferences'), 'utf8'));
+    assert.equal(preferences.download_bubble.partial_view_enabled, false);
+    const preferencePage = await provider.operationPage(context);
+    try {
+      await preferencePage.goto('chrome://prefs-internals/');
+      const loaded = JSON.parse(await preferencePage.locator('body').innerText());
+      assert.equal(loaded.download_bubble.partial_view_enabled.value, false);
+    } finally { await preferencePage.close(); }
+    console.log('PASS Chrome loaded the dedicated profile preference that suppresses automatic download bubbles');
+  }
   let events = 0;
   context.on('page', page => page.on('download', () => events++));
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -44,6 +63,7 @@ try {
       const updates = [];
       const result = await provider.download({ title: `Fixture ${kind}`, format: 'PDF', url: `${origin}/book/${kind}` }, directory, new AbortController().signal, update => updates.push(update));
       assert.deepEqual(await readFile(path.join(directory, result.filename)), payloadFor(kind));
+      assert.equal(provider.lastKnownQuotaLimit, 999, 'Normal detail pages establish the account limit baseline for later access recovery');
       assert.ok(!updates.some(update => update.state === 'saving' || update.receivedBytes === 19));
       console.log('PASS', kind, Date.now() - start, 'ms; download events:', events - previousEvents);
     } catch (error) {

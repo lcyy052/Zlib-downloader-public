@@ -138,3 +138,57 @@ test('local resume and retry cannot override an account-wide auto pause', async 
   assert.equal(queue.paused, true); assert.equal(queue.jobs[0].status, 'queued');
   assert.ok(queue.jobs.every(job => job.sources[0].state === 'active'));
 });
+
+for (const code of ['SITE_ACCESS_DENIED', 'SITE_VERIFICATION_REQUIRED', 'LOGIN_REQUIRED']) {
+  test(`${code} holds every booklist until explicit global resume`, async t => {
+    let blocked = true, calls = 0;
+    const queue = await setup(t, async () => {
+      calls++;
+      if (blocked) throw Object.assign(new Error('网站访问需要处理'), { code, needsUser: true });
+      return { filename: 'fixture.epub', bytes: 42 };
+    });
+    await queue.add([book(1), book(2)], { source: { id: 'one', title: 'Fixture one' } });
+    await until(() => !queue.busy);
+    assert.equal(calls, 1);
+    assert.equal(queue.autoPause.kind, 'site-access');
+    assert.equal(queue.autoPause.code, code);
+    assert.ok(queue.jobs.every(job => job.status === 'queued'));
+    await queue.add([book(3)], { source: { id: 'two', title: 'Fixture two' } });
+    await queue.action('batch-pause', 'one');
+    await queue.action('batch-resume', 'one');
+    assert.equal(queue.paused, true);
+    assert.equal(calls, 1);
+    assert.equal(await queue.resumeAfterQuotaCheck(queue.autoPause, { used: 0, limit: 999 }), false);
+    blocked = false;
+    await queue.action('resume'); await until(() => !queue.busy);
+    assert.equal(calls, 4);
+    assert.ok(queue.jobs.every(job => job.status === 'completed'));
+  });
+}
+
+test('website access hold persists without its original triggering record', async t => {
+  const queue = await setup(t, async () => { throw Object.assign(new Error('Website blocked'), { code: 'SITE_ACCESS_DENIED', needsUser: true }); });
+  await queue.add([book(1), book(2)]); await until(() => !queue.busy);
+  await queue.action('cancel', queue.jobs[0].id); await queue.action('clear');
+  const restarted = new DownloadQueue({ file: queue.file, directory: queue.directory, provider: queue.provider });
+  await restarted.init();
+  assert.equal(restarted.autoPause.kind, 'site-access'); assert.equal(restarted.paused, true);
+  assert.equal(await restarted.resumeAfterQuotaCheck(restarted.autoPause, { used: 0, limit: 999 }), false);
+  await restarted.close();
+});
+
+test('website block allows started transfers to finish and holds unopened requests', async t => {
+  const queue = await setup(t, async (b, directory, signal, progress) => {
+    if (b.title.endsWith('1')) {
+      progress({ receivedBytes: 5, transferStarted: true, message: 'Transferring' });
+      await until(() => queue.autoPause);
+      assert.equal(signal.aborted, false);
+      return { filename: 'preserved.epub', bytes: 42 };
+    }
+    throw Object.assign(new Error('Website blocked'), { code: 'SITE_ACCESS_DENIED', needsUser: true });
+  }, { concurrency: 2 });
+  await queue.add([book(1), book(2), book(3)]); await until(() => !queue.busy);
+  assert.deepEqual(queue.jobs.map(job => job.status), ['completed', 'queued', 'queued']);
+  queue.pauseForDownloadLimit(queue.jobs[1], downloadLimitError());
+  assert.equal(queue.autoPause.kind, 'site-access', 'Quota auto-resume must not replace a site verification hold');
+});

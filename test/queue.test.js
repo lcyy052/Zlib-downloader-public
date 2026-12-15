@@ -64,6 +64,95 @@ test('a failed book does not interrupt later downloads and can be retried separa
   assert.equal(queue.jobs[0].attempts, 2);
 });
 
+test('manual site recovery runs the verified book first before reopening parallel slots', async t => {
+  const started = []; let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const queue = await setup(t, async b => {
+    started.push(b.title);
+    if (b.title === 'Book 2') await gate;
+    return { filename: b.title + '.epub', bytes: 10 };
+  }, { concurrency: 3 });
+  queue.provider.canReuseDownloadPage = url => url === book(2).url;
+  queue.jobs = [1, 2, 3, 4].map(id => ({ id: String(id), book: book(id), status: 'queued', sources: [], attempts: 0 }));
+  queue.autoPause = { kind: 'site-access', code: 'SITE_VERIFICATION_REQUIRED', jobId: '2', message: 'Manual check' };
+  await queue.action('resume'); await until(() => started.length > 0);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(started, ['Book 2']);
+  release(); await until(() => !queue.busy);
+  assert.equal(started.length, 4);
+  assert.ok(queue.jobs.every(job => job.status === 'completed'));
+});
+
+test('reducing concurrency preserves existing transfers and waits before starting more', async t => {
+  const release = new Map(), started = [];
+  const queue = await setup(t, async (b, directory, signal) => {
+    started.push(b.title);
+    await new Promise(resolve => release.set(b.title, resolve));
+    assert.equal(signal.aborted, false);
+    return { filename: b.title + '.epub', bytes: 10 };
+  }, { concurrency: 3 });
+  await queue.add([book(1), book(2), book(3), book(4)]); await until(() => started.length === 3);
+  queue.setConcurrency(1);
+  release.get('Book 1')(); release.get('Book 2')();
+  await until(() => queue.jobs.filter(job => job.status === 'completed').length === 2);
+  assert.equal(started.length, 3);
+  release.get('Book 3')(); await until(() => started.length === 4);
+  release.get('Book 4')(); await until(() => !queue.busy);
+  assert.ok(queue.jobs.every(job => job.status === 'completed'));
+});
+
+test('batch retry downloads only failed books in the chosen list and is idempotent while queued', async t => {
+  const requests = [];
+  const queue = await setup(t, async b => { requests.push(b.title); return { filename: 'fixture.epub', bytes: 10 }; });
+  queue.jobs = [
+    { id: 'failed-a', book: book(1), status: 'failed', attempts: 2, progress: { receivedBytes: 3 }, finishedAt: 'old', sources: [{ id: 'a', state: 'active' }] },
+    { id: 'completed-a', book: book(2), status: 'completed', attempts: 1, sources: [{ id: 'a', state: 'active' }] },
+    { id: 'cancelled-a', book: book(3), status: 'cancelled', attempts: 1, sources: [{ id: 'a', state: 'active' }] },
+    { id: 'failed-b', book: book(4), status: 'failed', attempts: 1, sources: [{ id: 'b', state: 'active' }] },
+  ];
+  await queue.action('batch-retry-failed', 'a');
+  assert.equal(queue.paused, true);
+  assert.equal(queue.jobs[0].status, 'queued');
+  assert.equal(queue.jobs[0].progress, null);
+  assert.equal(queue.jobs[0].finishedAt, undefined);
+  await assert.rejects(queue.action('batch-retry-failed', 'a'), /没有可重试/);
+  assert.deepEqual(JSON.parse(await readFile(queue.file, 'utf8')).map(j => j.status), ['queued', 'completed', 'cancelled', 'failed']);
+  await queue.action('resume'); await until(() => !queue.busy);
+  assert.deepEqual(requests, ['Book 1']);
+  assert.equal(queue.jobs[0].attempts, 3);
+});
+
+test('batch retry preserves quota and recovery holds and individually paused or cancelled lists', async t => {
+  let calls = 0;
+  const queue = await setup(t, async () => { calls++; return { filename: 'fixture', bytes: 1 }; });
+  queue.jobs = [
+    { id: 'a', book: book(1), status: 'failed', sources: [{ id: 'a', state: 'paused' }] },
+    { id: 'b', book: book(2), status: 'failed', sources: [{ id: 'b', state: 'cancelled' }] },
+  ];
+  queue.autoPause = { kind: 'quota', message: '额度已满' };
+  queue.recovery = { message: '恢复等待确认', archives: [] };
+  queue.lastError = queue.recovery.message;
+  await queue.action('batch-retry-failed', 'a');
+  assert.equal(queue.paused, true); assert.equal(calls, 0);
+  assert.equal(queue.lastError, '恢复等待确认');
+  assert.equal(queue.jobs[0].sources[0].state, 'paused');
+  assert.ok(queue.recovery); assert.ok(queue.autoPause);
+  await assert.rejects(queue.action('batch-retry-failed', 'b'), /没有可重试/);
+  await queue.action('resume'); await until(() => !queue.busy);
+  assert.equal(calls, 0, 'The selected list still needs its own resume');
+  await queue.action('batch-resume', 'a'); await until(() => !queue.busy);
+  assert.equal(calls, 1);
+});
+
+test('batch retry rejects settling failures before modifying other records', async t => {
+  const queue = await setup(t, async () => ({ filename: 'fixture', bytes: 1 }));
+  queue.jobs = ['a', 'b'].map(id => ({ id, book: book(), status: 'failed', sources: [{ id: 'list', state: 'active' }] }));
+  queue.tasks.set('b', Promise.resolve());
+  await assert.rejects(queue.action('batch-retry-failed', 'list'), /正在结束/);
+  assert.ok(queue.jobs.every(j => j.status === 'failed'));
+  queue.tasks.clear();
+});
+
 test('transient download gateway failures retry automatically with a fresh attempt', async t => {
   let calls = 0;
   const queue = await setup(t, async () => {

@@ -10,13 +10,13 @@ export function booklistPageState(wait) {
   // A parent with display:none gives this child a zero-size bounding box even
   // when its own computed display is still block. Match actual visibility.
   const visible = Boolean(more && rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.visibility !== 'collapse');
-  if (wait) return count > wait.before || (!wait.requireGrowth && !visible);
+  if (wait) return count >= wait.before + (wait.minimumGrowth || 1) || (!wait.requireGrowth && !visible);
   return { count, visible };
 }
 
 export function booklistResponseInfo(text) {
-  let payload;
-  try { payload = JSON.parse(text); } catch { /* Some sites return HTML fragments. */ }
+  let payload, malformedJson = false;
+  try { payload = JSON.parse(text); } catch { malformedJson = /^\s*[\[{]/.test(text); }
   const data = payload?.data && typeof payload.data === 'object' ? payload.data : payload;
   if (payload?.success === false || payload?.success === 0 || payload?.status === 'error' || payload?.error) {
     const message = typeof payload.message === 'string' ? payload.message.slice(0, 200) : '分页接口未返回正常结果';
@@ -33,6 +33,8 @@ export function booklistResponseInfo(text) {
   } : null;
   const end = pagination?.lastPage || [payload, data, payload?.pagination, data?.pagination].some(value => value && (value.hasMore === false || value.hasNext === false));
   return {
+    bookCount: books?.length ?? null,
+    malformedJson,
     // Do not infer completion from an empty body, duplicates, or a timeout.
     emptyEnd: Boolean(end && books && books.length === 0),
     emptyPage: Boolean(books && books.length === 0 && pagination?.nextPage && !end),
@@ -50,6 +52,25 @@ export function booklistApiCursor(responseUrl, request, current, nextPage) {
   return { url: url.href, method: request.method, body: request.body, headers, page: nextPage };
 }
 
+// Only replay pagination requests actually observed in this list's browser page.
+export function booklistRequestCursor(responseUrl, request, listUrl) {
+  const url = new URL(responseUrl), list = new URL(listUrl);
+  const listId = list.pathname.split('/')[2];
+  const match = url.pathname.match(new RegExp(`^/papi/booklist/${listId}/get-books/(\\d+)/?$`));
+  if (url.origin !== list.origin || url.username || url.password || !match || !['GET', 'POST'].includes(request.method)) throw new Error('书单断点的分页地址无效');
+  const page = Number(match[1]);
+  if (!Number.isSafeInteger(page) || page < 1) throw new Error('书单断点的页码无效');
+  if (request.body != null && (typeof request.body !== 'string' || request.body.length > 65536)) throw new Error('书单分页请求正文无效');
+  const headers = Object.fromEntries(Object.entries(request.headers || {}).filter(([key]) => ['accept', 'content-type', 'x-requested-with'].includes(key.toLowerCase())));
+  return { url: url.href, method: request.method, body: request.method === 'POST' ? request.body : null, headers, page };
+}
+
+export function booklistRetryAt(value, now = Date.now(), fallbackSeconds = 60) {
+  const text = String(value ?? '').trim();
+  const time = /^\d+$/.test(text) ? now + Number(text) * 1000 : /[a-z]/i.test(text) ? Date.parse(text) : NaN;
+  return new Date(Number.isFinite(time) && time <= 8640000000000000 ? Math.max(now, time) : now + fallbackSeconds * 1000).toISOString();
+}
+
 // Executed in the already-verified browser: same origin/cookies, no new window.
 export async function fetchBooklistApiPage({ url, method, body, headers, timeoutMs }) {
   if (new URL(url).origin !== location.origin) throw new Error('拒绝跨站书单分页请求');
@@ -58,7 +79,11 @@ export async function fetchBooklistApiPage({ url, method, body, headers, timeout
   try {
     const response = await fetch(url, { method, body: method === 'GET' ? undefined : body, headers, credentials: 'same-origin', signal: controller.signal });
     if (new URL(response.url).origin !== location.origin) throw new Error('书单分页发生跨站跳转');
-    return { status: response.status, text: await response.text() };
+    if (response.status === 429) {
+      void response.body?.cancel().catch(() => {});
+      return { status: response.status, text: '', retryAfter: response.headers.get('retry-after') };
+    }
+    return { status: response.status, text: await response.text(), retryAfter: response.headers.get('retry-after') };
   } finally { clearTimeout(timer); }
 }
 
@@ -86,6 +111,9 @@ export async function readBooklistResponse(response, timeoutMs) {
       response.text(),
       new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error('分页响应正文接收超时'), { code: 'BOOKLIST_PAGE_TIMEOUT' })), timeoutMs); }),
     ]);
+  } catch (error) {
+    if (!error.code) error.code = 'BOOKLIST_RESPONSE_FAILED';
+    throw error;
   } finally { clearTimeout(timer); }
 }
 

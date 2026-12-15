@@ -8,6 +8,7 @@ import { readmeScreenshotState } from './readme-screenshot-data.mjs';
 // No production state is read, including saved files or running local services.
 // Keep the user-selected search image unchanged; regenerate the other views.
 const snapshot = readmeScreenshotState();
+let currentSnapshot = snapshot;
 const sessionShots = [
   { view: 'search', filename: 'readme-open-login-browser.png', button: '#login' },
   { view: 'queue', filename: 'readme-exit-app.png', button: '#exit-app' },
@@ -15,12 +16,15 @@ const sessionShots = [
 const settingsShot = { view: 'settings', filename: 'readme-settings.png' };
 const featureShots = [
   settingsShot,
+  { view: 'settings', filename: 'app-settings.png' },
+  { view: 'settings', filename: 'readme-recovery-settings.png', focus: 'recovery' },
   { view: 'booklist', filename: 'readme-booklist.png' },
+  { view: 'booklist', filename: 'readme-booklist-recovery.png', recovering: true },
   { view: 'queue', filename: 'readme-download-manager.png' },
 ];
 let shots = [sessionShots[0], ...featureShots, sessionShots[1]];
 if (process.argv.includes('--session-only')) shots = sessionShots;
-if (process.argv.includes('--settings-only')) shots = [settingsShot];
+if (process.argv.includes('--settings-only')) shots = featureShots.filter(shot => shot.view === 'settings');
 const assets = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'], '/favicon.svg': ['favicon.svg', 'image/svg+xml'] };
 const server = createServer(async (req, res) => {
   const asset = assets[new URL(req.url, 'http://localhost').pathname];
@@ -42,7 +46,7 @@ try {
     const request = route.request(), url = new URL(request.url());
     if (url.origin !== previewOrigin) { externalRequests++; return route.abort(); }
     if (request.method() !== 'GET') { mutationAttempts++; return route.abort(); }
-    if (url.pathname === '/api/state') return route.fulfill({ json: snapshot });
+    if (url.pathname === '/api/state') return route.fulfill({ json: currentSnapshot });
     if (url.pathname === '/api/events') return route.fulfill({ contentType: 'text/event-stream', body: ': fictional screenshot\n\n' });
     if (url.pathname.startsWith('/api/')) throw new Error('Unexpected screenshot API request');
     return route.continue();
@@ -51,7 +55,11 @@ try {
   await page.waitForFunction(() => document.querySelector('#queue-control-title').textContent !== '正在读取队列状态…');
   const output = new URL('../docs/images/', import.meta.url);
   await mkdir(output, { recursive: true });
-  for (const { view, filename, button } of shots) {
+  for (const { view, filename, button, focus, recovering } of shots) {
+    currentSnapshot = recovering ? readmeScreenshotState({ recovering: true }) : snapshot;
+    await page.setViewportSize({ width: 1440, height: view === 'settings' ? 1280 : 1080 });
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector('#queue-control-title').textContent !== '正在读取队列状态…');
     if (view !== 'search') await page.locator('.nav[data-view="' + view + '"]').click();
     if (view === 'queue' && !button) await page.locator('#queue-control-panel').scrollIntoViewIfNeeded();
     else await page.evaluate(() => scrollTo(0, 0));
@@ -65,6 +73,9 @@ try {
         }
         section.querySelector('#download-directory').textContent = '（已隐藏）';
       });
+      if (focus === 'recovery') {
+        await page.locator('#quota-recovery-form').evaluate(panel => scrollTo(0, scrollY + panel.getBoundingClientRect().top - 12));
+      }
     }
     const visibleText = await page.locator('body').innerText();
     const visibleInputs = await page.locator('input:visible').evaluateAll(inputs => inputs.map(input => input.value).join('\n'));
@@ -83,9 +94,18 @@ try {
       assert.equal(await page.locator('#site-url').inputValue(), '（已隐藏）');
       assert.equal(await page.locator('#download-directory-input').inputValue(), '（已隐藏）');
       assert.doesNotMatch(visibleText + '\n' + visibleInputs, /https?:\/\/|[a-z]:[\\/]|downloads\/demo/i);
-      const panel = await page.locator('#settings-form').boundingBox();
+      assert.equal(await page.locator('#booklist-page-seconds').inputValue(), '4');
+      assert.equal(await page.locator('#quota-auto-resume').inputValue(), 'on');
+      assert.equal(await page.locator('#access-auto-resume').inputValue(), 'on');
+      const panel = await page.locator(focus === 'recovery' ? '#access-recovery-form' : '#settings-form').boundingBox();
       assert.ok(panel, 'The settings form must be visible');
       options.clip = { x: 0, y: 0, width: 1440, height: Math.ceil(panel.y + panel.height + 14) };
+      assert.ok(options.clip.height <= page.viewportSize().height, 'Settings screenshot must include complete panels');
+    }
+    if (recovering) {
+      assert.equal(await page.locator('#resume-website-booklist').isVisible(), false);
+      assert.match(await page.locator('#stop-website-booklist').innerText(), /自动恢复/);
+      assert.match(await page.locator('#website-booklist-message').innerText(), /自动重试/);
     }
     await page.screenshot(options);
   }

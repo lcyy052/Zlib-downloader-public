@@ -4,6 +4,8 @@ import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { LibraryProvider } from '../src/provider.js';
+import { DownloadQueue } from '../src/queue.js';
+import { QuotaRecovery } from '../src/quota-recovery.js';
 
 const directory = await mkdtemp(path.join(os.tmpdir(), 'zlib-quota-browser-'));
 const provider = new LibraryProvider({ getSettings: () => ({ site: 'https://quota.fixture', browser: 'chrome', downloadConcurrency: 3 }), dataDir: directory, demo: false, headless: true });
@@ -11,6 +13,7 @@ provider.downloadTimeouts = { startTimeoutMs: 5000, idleTimeoutMs: 1000, totalTi
 const payload = Buffer.from('%PDF-1.7\nfixture\n%%EOF');
 let clicks = 0, nativeDownloads = 0;
 let probeMode = 'full', probes = 0;
+let restored = false, detailReads = 0;
 const server = http.createServer((req, res) => {
   if (req.url === '/file') { res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': payload.length }); res.end(payload); return; }
   if (req.url === '/quota-html') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end('<div role="alert">今日下载额度已用完</div>'); return; }
@@ -32,14 +35,24 @@ try {
       assert.equal(route.request().headers()['cache-control'], 'no-cache');
       if (probeMode === '503') return route.fulfill({ status: 503, body: 'Unavailable' });
       if (probeMode === 'login') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<title>Login fixture</title><form action="/login"><input type="password"></form><div>0/999 每日限额</div>' });
-      const counter = probeMode === 'full' ? '999/999' : probeMode === 'missing' ? '' : '0/999';
-      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<title>Quota probe fixture</title><div style="display:none"><b>' + counter + '</b><span>每日限额</span></div>' + (probeMode === 'contradictory' ? '<div role="alert">今日下载额度已用完</div>' : '') });
+      if (probeMode === '429') return route.fulfill({ status: 429, body: 'Too many requests' });
+      const counter = ['full', 'delayed', 'until-reload', 'reload-limited'].includes(probeMode) ? '999/999' : probeMode === 'missing' ? '' : '0/999';
+      if (probeMode === 'until-reload') probeMode = 'available';
+      if (probeMode === 'reload-limited') probeMode = '429';
+      const update = probeMode === 'delayed' ? '<script>setTimeout(() => document.querySelector("b").textContent = "0/999", 650)</script>'
+        : probeMode === 'late-login' ? '<script>setTimeout(() => document.body.insertAdjacentHTML("beforeend", \'<form action="/login"><input type="password"></form>\'), 300)</script>' : '';
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<title>Quota probe fixture</title><div style="display:none"><b>' + counter + '</b><span>每日限额</span></div>' + (probeMode === 'contradictory' ? '<div role="alert">今日下载额度已用完</div>' : '') + update });
     }
     if (url.pathname === '/quota-popup') return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<div role="alert">You have reached your daily download limit</div>' });
     if (url.pathname.startsWith('/clicked/')) { clicks++; return route.fulfill({ body: '' }); }
-    if (url.pathname.startsWith('/dl/')) return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<script>location.href=' + JSON.stringify(origin + '/' + url.pathname.split('/').at(-1)) + '</script>' });
+    if (url.pathname.startsWith('/dl/')) return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<body><script>location.href=' + JSON.stringify(origin + '/' + url.pathname.split('/').at(-1)) + '</script>' });
     const tag = url.pathname.split('/').at(-1);
-    const counter = tag === 'full' ? '999/999' : '2/3';
+    const recovery = ['full', 'scheduled'].includes(tag);
+    if (recovery) {
+      detailReads++;
+      if (restored) assert.equal(route.request().headers()['cache-control'], 'no-cache');
+    }
+    const counter = recovery ? (restored ? '0/999' : '999/999') : '2/3';
     const script = tag === 'inline' ? "fetch('/clicked/inline');setTimeout(()=>document.querySelector('#alert').innerHTML='今日下载额度已用完',100);return false"
       : tag === 'popup' ? "fetch('/clicked/popup');window.open('/quota-popup');return false" : '';
     const destination = ['node-quota', 'chrome-quota'].includes(tag) ? 'quota-html' : ['node-429', 'chrome-429'].includes(tag) ? 'limited' : 'file';
@@ -52,17 +65,45 @@ try {
   assert.ok(Date.now() - start < 5000); results.push('999/999 preflight blocks click');
 
   const pagesBefore = context.pages().length, clicksBefore = clicks;
-  for (const mode of ['full', 'available', 'missing', 'contradictory', '503', 'login']) {
+  for (const mode of ['full', 'available', 'delayed', 'missing', 'contradictory', '503', '429', 'login', 'late-login', 'reload-limited']) {
     probeMode = mode;
+    const before = probes;
     const probe = await provider.checkDownloadQuota();
-    assert.equal(probe.available, mode === 'available', mode);
+    assert.equal(probe.available, ['available', 'delayed'].includes(mode), mode);
+    assert.equal(probes - before, ['full', 'reload-limited'].includes(mode) ? 2 : 1, mode);
     if (mode === 'full') assert.deepEqual(probe.quota, { used: 999, limit: 999 });
     if (mode === 'available') assert.deepEqual(probe.quota, { used: 0, limit: 999 });
     assert.equal(context.pages().length, pagesBefore, 'Probe closes its own page');
   }
-  assert.equal(probes, 6); assert.equal(clicks, clicksBefore, 'Recovery probes never click downloads');
+  assert.equal(clicks, clicksBefore, 'Recovery probes never click downloads');
   assert.equal(provider.active, 0);
-  results.push('fresh quota recovery probes: full, recovered, missing, contradictory, 503, login; zero download clicks');
+  results.push('fresh probes: full, recovered, delayed, missing, contradictory, 503, 429, login');
+
+  restored = true;
+  const manual = await invoke('full');
+  assert.equal(detailReads, 2, 'Manual resume must refresh the held full document');
+  assert.deepEqual(await readFile(path.join(directory, manual.filename)), payload);
+  results.push('manual resume refreshes the retained full book page');
+
+  restored = false;
+  const queue = new DownloadQueue({ file: path.join(directory, 'queue.json'), directory, provider, delayMs: 0 });
+  let clock = 0;
+  const monitor = new QuotaRecovery({ queue, provider, getSettings: () => ({ quotaAutoResume: true, quotaCheckMinutes: 5 }), now: () => clock });
+  try {
+    await queue.init();
+    await queue.add([book('scheduled')]); await queue.pumpTask;
+    assert.equal(queue.autoPause?.kind, 'quota');
+    monitor.tick(); clock += 300001;
+    restored = true; probeMode = 'until-reload';
+    const before = probes;
+    monitor.tick(); await monitor.pending; await queue.pumpTask;
+    assert.equal(probes - before, 2, 'A stale full probe must reload once');
+    assert.equal(queue.jobs[0].status, 'completed', queue.jobs[0].message);
+    assert.equal(queue.autoPause, null);
+    assert.equal(detailReads, 4, 'Scheduled resume must also refresh the old book document');
+    assert.deepEqual(await readFile(path.join(directory, queue.jobs[0].filename)), payload);
+    results.push('scheduled check refreshes stale homepage and resumes the same book without user action');
+  } finally { await monitor.close(); await queue.close(); }
 
   const saved = await invoke('available');
   assert.deepEqual(await readFile(path.join(directory, saved.filename)), payload);

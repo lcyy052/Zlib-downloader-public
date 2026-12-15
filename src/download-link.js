@@ -11,7 +11,7 @@ export function downloadCandidates(links, pageUrl) {
   }).sort((a, b) => Number(/(?:^|\s)addDownloadedBook(?:\s|$)/.test(b.className || '')) - Number(/(?:^|\s)addDownloadedBook(?:\s|$)/.test(a.className || '')));
 }
 
-export async function findDownloadButton(page, { timeoutMs = 10000, pollMs = 150 } = {}) {
+export async function findDownloadButton(page, { timeoutMs = 10000, pollMs = 150, checkAccess } = {}) {
   const deadline = Date.now() + timeoutMs;
   do {
     const anchors = page.locator('a[href]');
@@ -22,5 +22,8 @@ export async function findDownloadButton(page, { timeoutMs = 10000, pollMs = 150
     }
     if (Date.now() < deadline) await page.waitForTimeout(pollMs);
   } while (Date.now() < deadline);
+  // A challenge may appear after DOMContentLoaded while the button is awaited.
+  // Preserve its actionable error instead of reducing it to a missing-book link.
+  await checkAccess?.();
   throw new Error('未找到可用的文件下载链接（已排除线上阅读按钮）。请检查登录状态、下载额度或该版本是否允许下载。');
 }
