@@ -1,5 +1,5 @@
 export function accessRecoverySettings(input = {}) {
-  const enabled = input.siteAccessAutoResume ?? false;
+  const enabled = input.siteAccessAutoResume ?? true;
   const minutes = input.siteAccessCheckMinutes ?? 30;
   if (typeof enabled !== 'boolean') throw new Error('访问恢复选项必须为布尔值');
   if (!Number.isInteger(minutes) || minutes < 5 || minutes > 1440) throw new Error('访问检查间隔必须为 5–1440 分钟');

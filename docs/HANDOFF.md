@@ -74,7 +74,7 @@ test:quota 是真实 Chrome 的本地 fixture，不访问真实网站或消耗�
 
 ### 额度自动恢复（2026-10-15）
 
-src/quota-recovery.js 由服务管理生命周期，每分钟检查定时器，到 quotaCheckMinutes（5–1440，默认 30）再探测。quotaAutoResume 默认 false，可通过独立 POST /api/quota-recovery 修改，不要求清空已有队列、不重建登录会话。状态通过 queue.quotaRecovery / SSE 展示。定时器不会在服务退出后运行；开启且有额度自动暂停原因时，重启后重新安排下一次检查。
+src/quota-recovery.js 由服务管理生命周期，每分钟检查定时器，到 quotaCheckMinutes（5–1440，默认 30）再探测。quotaAutoResume 默认 true，已有设置中的 false 会保留，可通过独立 POST /api/quota-recovery 修改，不要求清空已有队列、不重建登录会话。状态通过 queue.quotaRecovery / SSE 展示。定时器不会在服务退出后运行；开启且有额度自动暂停原因时，重启后重新安排下一次检查。
 
 provider.checkDownloadQuota 新建后台页面，带 no-cache 读取站点首页、检查 HTTP/验证/登录页面，读取明确的已用/限额，关闭自身页面；不点击下载按钮、不刷新用户正在验证的页面。DownloadQueue.resumeAfterQuotaCheck 需要当前 autoPause 对象一致、非 manual、无其他保存异常、新计数明确可用且限额匹配原账号，才清除全局门。仅有明确耗尽文字但无原计数时不自动恢复，以免把游客额度当作账号恢复。已有失败不重排，各 source.state 不修改。
 

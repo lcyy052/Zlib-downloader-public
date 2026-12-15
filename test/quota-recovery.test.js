@@ -7,8 +7,10 @@ import { DownloadQueue } from '../src/queue.js';
 import { QuotaRecovery, quotaRecoverySettings } from '../src/quota-recovery.js';
 import { dailyQuotaFromText, downloadLimitFromText } from '../src/download-limit.js';
 
-test('recovery settings are opt-in and intervals are bounded', () => {
-  assert.deepEqual(quotaRecoverySettings(), { quotaAutoResume: false, quotaCheckMinutes: 30 });
+test('quota recovery defaults on, preserves an explicit opt-out and bounds intervals', () => {
+  assert.deepEqual(quotaRecoverySettings(), { quotaAutoResume: true, quotaCheckMinutes: 30 });
+  assert.deepEqual(quotaRecoverySettings({ quotaAutoResume: false, quotaCheckMinutes: 60 }), { quotaAutoResume: false, quotaCheckMinutes: 60 });
+  assert.deepEqual(quotaRecoverySettings({ quotaCheckMinutes: 60 }), { quotaAutoResume: true, quotaCheckMinutes: 60 });
   assert.deepEqual(quotaRecoverySettings({ quotaAutoResume: true, quotaCheckMinutes: 5 }), { quotaAutoResume: true, quotaCheckMinutes: 5 });
   for (const value of [0, 4, 1441, '30', 5.5]) assert.throws(() => quotaRecoverySettings({ quotaCheckMinutes: value }));
   assert.throws(() => quotaRecoverySettings({ quotaAutoResume: 'true' }));

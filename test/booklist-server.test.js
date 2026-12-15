@@ -52,6 +52,13 @@ test('server restores automatic booklist recovery across restart and preserves e
       }
     `);
     await start();
+    const firstSettings = (await (await fetch(origin + '/api/state')).json()).settings;
+    assert.equal(firstSettings.quotaAutoResume, true);
+    assert.equal(firstSettings.siteAccessAutoResume, true);
+    assert.equal(firstSettings.quotaCheckMinutes, 30);
+    assert.equal(firstSettings.siteAccessCheckMinutes, 30);
+    assert.equal((await post('quota-recovery', { quotaAutoResume: false, quotaCheckMinutes: 60 })).status, 200);
+    assert.equal((await post('access-recovery', { siteAccessAutoResume: false, siteAccessCheckMinutes: 90 })).status, 200);
     assert.equal((await post('booklist/import', { url })).status, 200);
     const saved = await waitFor(job => job?.recovery?.state === 'waiting');
     assert.equal(saved.running, true);
@@ -59,6 +66,11 @@ test('server restores automatic booklist recovery across restart and preserves e
     assert.equal(JSON.parse(await readFile(file, 'utf8')).checkpoint.cursor.page, 3);
     for (const [endpoint, input] of [['booklist/import-resume', { booklistId: saved.id }], ['booklist/import', { url: url.replace('/1/', '/2/') }]]) assert.equal((await post(endpoint, input)).status, 400);
     await stop(); await start();
+    const restoredSettings = (await (await fetch(origin + '/api/state')).json()).settings;
+    assert.equal(restoredSettings.quotaAutoResume, false);
+    assert.equal(restoredSettings.siteAccessAutoResume, false);
+    assert.equal(restoredSettings.quotaCheckMinutes, 60);
+    assert.equal(restoredSettings.siteAccessCheckMinutes, 90);
     assert.equal((await state()).id, saved.id);
     assert.equal((await post('booklist/import-resume', { booklistId: saved.id })).status, 400);
     await stop();

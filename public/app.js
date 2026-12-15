@@ -426,8 +426,8 @@ async function refresh() {
     notice('#connection-error', '');
     $('#demo-banner').hidden = !data.demo; $('#mode').textContent = data.demo ? '演示模式' : '本地模式';
     if (first) { $('#site-url').value = data.settings.site; $('#browser-choice').value = data.settings.browser || 'chrome'; $('#browser-mode').value = data.settings.browserMode || 'background'; $('#download-directory-input').value = data.settings.downloadDirectory || data.directory; $('#download-concurrency').value = data.settings.downloadConcurrency || 2; $('#booklist-page-seconds').value = data.settings.booklistPageSeconds || 4; }
-    if (first) { $('#quota-auto-resume').value = data.settings.quotaAutoResume ? 'on' : 'off'; $('#quota-check-minutes').value = data.settings.quotaCheckMinutes || 30; }
-    if (first) { $('#access-auto-resume').value = data.settings.siteAccessAutoResume ? 'on' : 'off'; $('#access-check-minutes').value = data.settings.siteAccessCheckMinutes || 30; }
+    if (first) { $('#quota-auto-resume').value = data.settings.quotaAutoResume === false ? 'off' : 'on'; $('#quota-check-minutes').value = data.settings.quotaCheckMinutes || 30; }
+    if (first) { $('#access-auto-resume').value = data.settings.siteAccessAutoResume === false ? 'off' : 'on'; $('#access-check-minutes').value = data.settings.siteAccessCheckMinutes || 30; }
     $('#download-directory').textContent = data.directory;
     if (first && data.websiteBooklist) $('#website-booklist-url').value = data.websiteBooklist.url;
     $('#browser-session').textContent = data.browserSession ? `${data.browserSession.browser || '浏览器'} · ${data.browserSession.open ? '已打开' : '未打开'}。${data.browserSession.message || '点击右上角打开登录浏览器。'}` : '服务版本已更新，请重启本地服务以启用 Chrome 会话。';

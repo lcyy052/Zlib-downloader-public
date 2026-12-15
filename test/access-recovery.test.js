@@ -6,8 +6,10 @@ import path from 'node:path';
 import { DownloadQueue } from '../src/queue.js';
 import { AccessRecovery, accessRecoverySettings } from '../src/access-recovery.js';
 
-test('access recovery settings default off and accept configurable bounded intervals', () => {
-  assert.deepEqual(accessRecoverySettings(), { siteAccessAutoResume: false, siteAccessCheckMinutes: 30 });
+test('access recovery defaults on, preserves an explicit opt-out and bounds intervals', () => {
+  assert.deepEqual(accessRecoverySettings(), { siteAccessAutoResume: true, siteAccessCheckMinutes: 30 });
+  assert.deepEqual(accessRecoverySettings({ siteAccessAutoResume: false, siteAccessCheckMinutes: 60 }), { siteAccessAutoResume: false, siteAccessCheckMinutes: 60 });
+  assert.deepEqual(accessRecoverySettings({ siteAccessCheckMinutes: 60 }), { siteAccessAutoResume: true, siteAccessCheckMinutes: 60 });
   assert.equal(accessRecoverySettings({ siteAccessAutoResume: true, siteAccessCheckMinutes: 60 }).siteAccessCheckMinutes, 60);
   for (const minutes of [0, 4, 1441, 5.5, '30']) assert.throws(() => accessRecoverySettings({ siteAccessCheckMinutes: minutes }));
   assert.throws(() => accessRecoverySettings({ siteAccessAutoResume: 1 }));

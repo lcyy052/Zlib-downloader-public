@@ -1,5 +1,5 @@
 export function quotaRecoverySettings(input = {}) {
-  const enabled = input.quotaAutoResume ?? false;
+  const enabled = input.quotaAutoResume ?? true;
   const minutes = input.quotaCheckMinutes ?? 30;
   if (typeof enabled !== 'boolean') throw new Error('额度自动恢复选项必须为布尔值');
   if (!Number.isInteger(minutes) || minutes < 5 || minutes > 1440) throw new Error('额度检查间隔必须为 5–1440 分钟');
