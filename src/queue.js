@@ -368,8 +368,12 @@ export class DownloadQueue {
       ? { attempt: Math.max(1, Number.isSafeInteger(reason.attempt) ? reason.attempt : 1), probing: false,
         nextRetryAt: new Date(Math.max(this.now() + 60000, Number.isFinite(saved) ? saved : 0)).toISOString() }
       : requestLimitPlan(null, reason, this.now());
-    this.autoPause = { ...reason, ...plan };
-    for (const job of this.jobs) if (job.autoPause?.kind === 'request-limit') job.autoPause = this.autoPause;
+    this.autoPause = { ...reason, ...plan, message: downloadLimitError('request-limit', { httpStatus: 429 }).message };
+    this.lastError = this.autoPause.message;
+    for (const job of this.jobs) if (job.autoPause?.kind === 'request-limit') {
+      job.autoPause = this.autoPause;
+      if (job.status === 'queued') job.message = this.autoPause.message;
+    }
     await this.save();
     return true;
   }
