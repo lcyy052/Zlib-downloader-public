@@ -52,7 +52,7 @@ export async function downloadWithBrowserStream({ context, page, url, destinatio
             const limit = downloadLimitFromText(Buffer.concat(chunks).toString('utf8'), event.responseStatusCode);
             if (limit) throw limit;
           }
-          if (event.responseStatusCode >= 400) throw downloadHttpError(event.responseStatusCode);
+          if (event.responseStatusCode >= 400) throw downloadHttpError(event.responseStatusCode, { retryAfter: header(event.responseHeaders, 'retry-after') });
           if (event.responseErrorReason) throw new Error(`Chrome 网络请求失败（${event.responseErrorReason}）`);
           if (isPage) throw new Error('网站返回了网页而非电子书，请检查登录状态或下载额度');
           const body = await session.send('Fetch.takeResponseBodyAsStream', { requestId: event.requestId });

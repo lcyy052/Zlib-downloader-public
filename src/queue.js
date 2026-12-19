@@ -7,6 +7,7 @@ import { findExistingDownload } from './existing-download.js';
 import { downloadHttpStatus, isRetryableDownloadHttpError } from './download-errors.js';
 import { isDownloadLimit, downloadLimitError } from './download-limit.js';
 import { loadQueueFile, loadQueueState, recoverySummary } from './queue-storage.js';
+import { requestLimitPlan } from './request-limit-recovery.js';
 
 function folderForSource(source) {
   return source ? safeFilename(String(source.title || '').trim() || '未命名书单') : '';
@@ -43,8 +44,8 @@ async function waitForRetry(delayMs, signal) {
 }
 
 export class DownloadQueue {
-  constructor({ file, provider, directory, concurrency = 1, delayMs = 2500, retryDelays = [5000, 15000, 30000], originRetryDelays = [30000, 60000, 120000], onChange = () => {}, onEvent = () => {} }) {
-    Object.assign(this, { file, provider, delayMs, retryDelays, originRetryDelays, onChange, onEvent });
+  constructor({ file, provider, directory, concurrency = 1, delayMs = 2500, retryDelays = [5000, 15000, 30000], originRetryDelays = [30000, 60000, 120000], onChange = () => {}, onEvent = () => {}, now = Date.now }) {
+    Object.assign(this, { file, provider, delayMs, retryDelays, originRetryDelays, onChange, onEvent, now });
     this.setDirectory(directory);
     this.setConcurrency(concurrency);
     this.jobs = []; this.paused = true; this.busy = false; this.controllers = new Map(); this.tasks = new Map(); this.pumpTask = null; this.saves = Promise.resolve(); this.lastError = ''; this.autoPause = null;
@@ -179,6 +180,11 @@ export class DownloadQueue {
     });
   }
   async action(action, id, ids = [], { source = 'manual' } = {}) {
+    if (action === 'resume' && this.autoPause?.kind === 'request-limit' && Date.parse(this.autoPause.nextRetryAt) > this.now()) throw new Error('网站限制请求，尚未到下一次重试时间，请继续等待');
+    if (action === 'resume' && this.autoPause?.kind === 'request-limit' && !this.recovery) {
+      if (!await this.resumeAfterRequestLimit(this.autoPause, { manual: true })) throw new Error('正在等待网站限制解除，或仍有任务处理中，请按页面显示的时间稍后继续');
+      return;
+    }
     if (action === 'pause') {
       this.controlVersion++;
       this.paused = true;
@@ -193,10 +199,10 @@ export class DownloadQueue {
       this.controlVersion++;
       const kind = this.autoPause?.kind;
       const pending = job => job.status === 'queued' && runnable(job);
-      const recovered = (kind === 'site-access' || kind === 'quota') && this.provider.canReuseDownloadPage &&
+      const recovered = (kind === 'site-access' || kind === 'quota' || kind === 'request-limit') && this.provider.canReuseDownloadPage &&
         this.jobs.find(job => pending(job) && this.provider.canReuseDownloadPage(job.book.url));
       // Check the retained document first, before opening the rest of a parallel batch.
-      this.resumeProbeId = recovered?.id || (kind === 'site-access' ? this.autoPause.jobId : kind === 'quota' ? this.jobs.find(pending)?.id : null);
+      this.resumeProbeId = recovered?.id || (kind === 'site-access' ? this.autoPause.jobId : kind === 'quota' || kind === 'request-limit' ? this.jobs.find(pending)?.id : null);
       this.paused = false; this.lastError = ''; this.autoPause = null; this.recovery = null;
       for (const job of this.jobs) if (job.autoPause) { delete job.autoPause; if (job.status === 'queued') job.message = '等待继续下载'; }
     }
@@ -313,7 +319,14 @@ export class DownloadQueue {
           }
         }
         if (job.status === 'cancelled') await unlink(path.join(jobDirectory, result.filename)).catch(() => {});
-        else { Object.assign(job, result); job.status = 'completed'; job.message = result.reused ? '文件已存在，已跳过下载' : '已保存'; job.progress = { receivedBytes: result.bytes, totalBytes: result.bytes, percent: 100 }; job.finishedAt = new Date().toISOString(); }
+        else {
+          Object.assign(job, result); job.status = 'completed'; job.message = result.reused ? '文件已存在，已跳过下载' : '已保存'; job.progress = { receivedBytes: result.bytes, totalBytes: result.bytes, percent: 100 }; job.finishedAt = new Date().toISOString();
+          if (!result.reused && this.autoPause?.kind === 'request-limit' && this.autoPause.probing && !this.autoPause.manual && this.resumeProbeId === job.id) {
+            this.autoPause = null; this.lastError = ''; this.resumeProbeId = null;
+            for (const item of this.jobs) if (item.autoPause?.kind === 'request-limit') { delete item.autoPause; if (item.status === 'queued') item.message = '等待继续下载'; }
+            this.onEvent('request_limit_recovery_completed');
+          }
+        }
       } catch (e) {
         if (isDownloadLimit(e) && !controller.signal.aborted && job.status !== 'cancelled') {
           this.pauseForDownloadLimit(job, e);
@@ -342,7 +355,42 @@ export class DownloadQueue {
     const reason = { kind: quota ? 'quota' : 'request-limit', message, detectedAt: new Date().toISOString(), ...(error.quota ? { quota: error.quota } : {}) };
     // A definite quota signal is stronger than an ambiguous rate-limit response.
     if (!this.autoPause || quota && this.autoPause.kind !== 'site-access') this.autoPause = reason;
+    if (!quota && this.autoPause.kind === 'request-limit') {
+      const previous = this.autoPause === reason ? null : this.autoPause;
+      this.autoPause = { ...reason, jobId: job.id, ...requestLimitPlan(error, previous, this.now()) };
+    }
     this.holdPendingDownloads(job);
+  }
+  async armRequestLimitRecovery(reason, { manual = false } = {}) {
+    if (this.closing || !this.paused || this.autoPause !== reason || reason.manual && !manual || this.recovery || this.lastError !== reason.message) return false;
+    const saved = Date.parse(reason.nextRetryAt);
+    const plan = reason.probing
+      ? { attempt: Math.max(1, Number.isSafeInteger(reason.attempt) ? reason.attempt : 1), probing: false,
+        nextRetryAt: new Date(Math.max(this.now() + 60000, Number.isFinite(saved) ? saved : 0)).toISOString() }
+      : requestLimitPlan(null, reason, this.now());
+    this.autoPause = { ...reason, ...plan };
+    for (const job of this.jobs) if (job.autoPause?.kind === 'request-limit') job.autoPause = this.autoPause;
+    await this.save();
+    return true;
+  }
+  async resumeAfterRequestLimit(reason, { manual = false } = {}) {
+    const target = this.jobs.find(job => job.id === reason?.jobId && job.status === 'queued' && runnable(job))
+      || this.jobs.find(job => job.status === 'queued' && runnable(job));
+    const due = Date.parse(reason?.nextRetryAt);
+    if (this.closing || this.requestLimitRecovery?.closed || !this.paused || this.autoPause !== reason || reason?.kind !== 'request-limit'
+      || reason.manual && !manual || this.recovery || this.lastError !== reason.message || this.busy || this.controllers.size
+      || this.provider.active || this.provider.launching || !target) return false;
+    if (!Number.isFinite(due)) { await this.armRequestLimitRecovery(reason, { manual }); return false; }
+    if (due > this.now()) return false;
+    const probing = { ...reason, manual: false, probing: true, jobId: target.id };
+    this.controlVersion++; this.autoPause = probing; this.resumeProbeId = target.id;
+    for (const job of this.jobs) if (job.autoPause?.kind === 'request-limit') job.autoPause = probing;
+    await this.save();
+    if (this.closing || this.requestLimitRecovery?.closed || this.autoPause !== probing || this.lastError !== probing.message) return false;
+    this.paused = false; this.onChange();
+    this.onEvent('queue_resumed', { source: manual ? 'manual-request-limit' : 'request-limit-recovery' });
+    this.kick();
+    return true;
   }
   pauseForSiteAccess(job, error) {
     // Require an explicit manual continuation, even when quota auto-resume is on.
@@ -412,6 +460,16 @@ export class DownloadQueue {
     while (true) {
       if (!this.paused) {
         while (this.tasks.size < this.concurrency) {
+          if (this.autoPause?.kind === 'request-limit' && this.autoPause.probing) {
+            if (this.tasks.size) break;
+            const candidate = this.jobs.find(job => job.id === this.resumeProbeId && job.status === 'queued' && runnable(job))
+              || this.jobs.find(job => job.status === 'queued' && runnable(job));
+            if (!candidate) {
+              this.paused = true; this.autoPause = { ...this.autoPause, probing: false };
+              await this.save(); break;
+            }
+            this.resumeProbeId = candidate.id; this.run(candidate); break;
+          }
           if (this.resumeProbeId) {
             const recovered = this.jobs.find(job => job.id === this.resumeProbeId);
             if (recovered?.status === 'running') break;
@@ -428,7 +486,7 @@ export class DownloadQueue {
       if (!this.paused && this.jobs.some(job => job.status === 'queued' && runnable(job)) && this.delayMs) await new Promise(resolve => setTimeout(resolve, this.delayMs));
     }
   }
-  snapshot() { return { jobs: this.jobs, paused: this.paused, busy: this.busy, concurrency: this.concurrency, error: this.lastError, recovery: recoverySummary(this.recovery), autoPause: this.autoPause, quotaRecovery: this.quotaRecovery?.snapshot(), accessRecovery: this.accessRecovery?.snapshot(), summary: summarizeJobs(this.jobs), batches: summarizeBatches(this.jobs) }; }
+  snapshot() { return { jobs: this.jobs, paused: this.paused, busy: this.busy, concurrency: this.concurrency, error: this.lastError, recovery: recoverySummary(this.recovery), autoPause: this.autoPause, quotaRecovery: this.quotaRecovery?.snapshot(), accessRecovery: this.accessRecovery?.snapshot(), requestLimitRecovery: this.requestLimitRecovery?.snapshot(), summary: summarizeJobs(this.jobs), batches: summarizeBatches(this.jobs) }; }
   async close() {
     this.closing = true;
     this.paused = true;

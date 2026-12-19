@@ -20,8 +20,8 @@ export function watchDownload(context, page, { idleTimeoutMs = 120000, totalTime
     idleTimer = setTimeout(() => fail(`文件传输连续 ${Math.round(idleTimeoutMs / 1000)} 秒没有收到新数据，已停止此任务；可稍后重试，其他书籍会继续下载。`), idleTimeoutMs);
     idleTimer.unref?.();
   }
-  function failHttp(status) {
-    fail(downloadHttpError(status));
+  function failHttp(status, retryAfter) {
+    fail(downloadHttpError(status, { retryAfter }));
   }
   async function onPage(popup) {
     try {
@@ -30,14 +30,15 @@ export function watchDownload(context, page, { idleTimeoutMs = 120000, totalTime
       await popup.waitForLoadState('domcontentloaded', { timeout: 15000 });
       if (checkLimit) { const limit = await checkLimit(popup); if (limit && !disposed) { fail(limit); return; } }
       const status = navigationErrors.get(popup.url());
-      if (status && !disposed) failHttp(status);
+      if (status && !disposed) failHttp(status.status, status.retryAfter);
     } catch { /* Closing or attachment-download popups need no document check. */ }
   }
   async function onResponse(response) {
     try {
       if (disposed || !response.request().isNavigationRequest()) return;
       // The first popup response can arrive before Playwright has assigned its frame.
-      if (response.status() >= 400) navigationErrors.set(response.url(), response.status());
+      const retryAfter = typeof response.headers === 'function' ? response.headers()['retry-after'] : undefined;
+      if (response.status() >= 400) navigationErrors.set(response.url(), { status: response.status(), retryAfter });
       const frame = response.frame(), responsePage = frame.page();
       if (frame !== responsePage.mainFrame()) return;
       if (responsePage !== page && await responsePage.opener() !== page) return;
@@ -45,7 +46,7 @@ export function watchDownload(context, page, { idleTimeoutMs = 120000, totalTime
       if (responsePage !== page) popups.add(responsePage);
       const limit = await downloadLimitOnResponse(response);
       if (limit) fail(limit);
-      else if (response.status() >= 400) failHttp(response.status());
+      else if (response.status() >= 400) failHttp(response.status(), retryAfter);
     } catch { /* A response may belong to a tab that has already closed. */ }
   }
   context.on('response', onResponse);

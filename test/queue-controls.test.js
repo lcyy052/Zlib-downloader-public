@@ -59,6 +59,20 @@ test('access recovery UI shows its own next check and manual pause overrides it'
   assert.match(queueControlState(queue).description, /不会自动恢复/);
 });
 
+test('download 429 shows its cooldown, permits stopping automation and identifies the one-file probe', () => {
+  const future = new Date(Date.now()+3600000).toISOString();
+  const queue = { paused: true, jobs: [queued()], autoPause: { kind: 'request-limit', message: 'HTTP 429', nextRetryAt: future },
+    requestLimitRecovery: { enabled: true, message: '等待后自动先恢复一本', nextCheckAt: future } };
+  assert.match(queueControlState(queue).description, /等待后自动先恢复一本/);
+  assert.match(queueControlState(queue).description, /下次检查/);
+  assert.deepEqual(queueResumeState(queue), { disabled: true, label: '等待自动恢复' });
+  queue.autoPause.probing = true; queue.paused = false;
+  assert.equal(queueControlState(queue).title, '正在恢复下载 · 先处理一本');
+  queue.autoPause.manual = true; queue.paused = true;
+  assert.equal(queueControlState(queue).title, '已手动保持暂停');
+  assert.doesNotMatch(queueControlState(queue).description, /下次检查/);
+});
+
 test('global pause names the blocking gate rather than generic waiting', () => {
   const queue = { paused: true, jobs: [queued()] };
   assert.equal(queueControlState(queue).title, '总队列已暂停');

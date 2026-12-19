@@ -6,10 +6,10 @@ function queueControlState(queue) {
   if (queue.recovery) return { title: '下载记录已恢复，等待确认', description: queue.recovery.message, pending };
   if (queue.autoPause) {
     const reason = queue.autoPause;
-    const recovery = reason.kind === 'quota' ? queue.quotaRecovery : reason.kind === 'site-access' && reason.code === 'SITE_ACCESS_DENIED' ? queue.accessRecovery : null;
+    const recovery = reason.kind === 'quota' ? queue.quotaRecovery : reason.kind === 'request-limit' ? queue.requestLimitRecovery : reason.kind === 'site-access' && reason.code === 'SITE_ACCESS_DENIED' ? queue.accessRecovery : null;
     const description = reason.manual ? '不会自动恢复，请手动继续。' : recovery?.enabled
       ? (recovery.message || '等待定时检查') + '。' + (recovery.nextCheckAt ? '下次检查：' + new Date(recovery.nextCheckAt).toLocaleString() + '。' : '') : reason.message;
-    return { title: reason.manual ? '已手动保持暂停' : reason.kind === 'quota' ? '下载额度已满，已自动暂停' : reason.kind === 'site-access' ? '网站访问受阻，已自动暂停' : '网站限制请求，已自动暂停', description: description + (running ? '已有 ' + running + ' 本正在处理，已接收字节的文件会继续保存。' : '等待任务已保留，不会自动按本机日期恢复。'), pending };
+    return { title: reason.manual ? '已手动保持暂停' : reason.kind === 'request-limit' && reason.probing && !queue.paused ? '正在恢复下载 · 先处理一本' : reason.kind === 'quota' ? '下载额度已满，已自动暂停' : reason.kind === 'site-access' ? '网站访问受阻，已自动暂停' : '网站限制请求，已自动暂停', description: description + (running ? '已有 ' + running + ' 本正在处理，已接收字节的文件会继续保存。' : '等待任务已保留，不会自动按本机日期恢复。'), pending };
   }
   if (queue.paused) return { title: '总队列已暂停', description: queue.error ? '发生异常后队列已暂停，请先处理错误提示，再继续下载。' : pending ? `还有 ${pending} 本待下载。登录验证不会自动开始，请点击“开始 / 继续下载”。` : '暂无待下载任务，添加书单或书籍后即可开始。', pending };
   const runnable = queue.jobs.some(job => job.status === 'queued' && (!job.sources?.length || job.sources.some(source => (source.state || 'active') === 'active')));
@@ -26,6 +26,7 @@ function batchStatus(batch, queue) {
 }
 function queueResumeState(queue) {
   const { pending } = queueControlState(queue);
+  if (queue.autoPause?.kind === 'request-limit' && Date.parse(queue.autoPause.nextRetryAt) > Date.now()) return { disabled: true, label: queue.autoPause.manual ? '等待重试时间' : '等待自动恢复' };
   return { disabled: !queue.paused || (!pending && !queue.recovery), label: queue.recovery && !pending ? '确认恢复并开启队列' : '开始 / 继续下载' };
 }
 const batchResumeLabel = queue => queue.paused ? '解除本书单暂停' : '继续本书单';
@@ -67,7 +68,7 @@ async function task(button, fn) {
 function syncControls() {
   $('#download-matches').disabled = !state.choices.size;
   $('#match-list').disabled = $('#parse-list').disabled = !!state.app?.matching?.running;
-  if (state.app) { const q = state.app.queue; const automatic = !q.autoPause?.manual && (q.autoPause?.kind === 'quota' && q.quotaRecovery?.enabled || q.autoPause?.kind === 'site-access' && q.autoPause?.code === 'SITE_ACCESS_DENIED' && q.accessRecovery?.enabled); $('#pause-queue').disabled = q.paused && !q.jobs.some(job => job.status === 'running') && !automatic; $('#resume-queue').disabled = queueResumeState(q).disabled; }
+  if (state.app) { const q = state.app.queue; const automatic = !q.autoPause?.manual && (q.autoPause?.kind === 'request-limit' && q.requestLimitRecovery?.enabled || q.autoPause?.kind === 'quota' && q.quotaRecovery?.enabled || q.autoPause?.kind === 'site-access' && q.autoPause?.code === 'SITE_ACCESS_DENIED' && q.accessRecovery?.enabled); $('#pause-queue').disabled = q.paused && !q.jobs.some(job => job.status === 'running') && !automatic; $('#resume-queue').disabled = queueResumeState(q).disabled; }
   selection();
   websiteControls();
 }
@@ -359,7 +360,7 @@ function renderQueue(queue) {
   const controls = queueControlState(queue);
   const recovery = queue.quotaRecovery;
   const access = queue.accessRecovery;
-  const canHold = !queue.autoPause?.manual && (queue.autoPause?.kind === 'quota' && recovery?.enabled || queue.autoPause?.kind === 'site-access' && queue.autoPause?.code === 'SITE_ACCESS_DENIED' && access?.enabled);
+  const canHold = !queue.autoPause?.manual && (queue.autoPause?.kind === 'request-limit' && queue.requestLimitRecovery?.enabled || queue.autoPause?.kind === 'quota' && recovery?.enabled || queue.autoPause?.kind === 'site-access' && queue.autoPause?.code === 'SITE_ACCESS_DENIED' && access?.enabled);
   const lastQuotaCheck = recovery?.lastCheckedAt ? ' · 上次检查 ' + new Date(recovery.lastCheckedAt).toLocaleString()
     + (recovery.quota ? `（已用 ${recovery.quota.used} / ${recovery.quota.limit}）` : '（未确认额度）') : '';
   $('#quota-recovery-status').textContent = recovery ? recovery.message + lastQuotaCheck + (recovery.nextCheckAt ? ' · 下次检查：' + new Date(recovery.nextCheckAt).toLocaleString() : '') : '新功能需要重启服务后生效';

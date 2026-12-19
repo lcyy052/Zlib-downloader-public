@@ -241,6 +241,19 @@ try {
   assert.equal(fixture.queue.paused, true);
   assert.equal(await action('a', 'batch-retry-failed').count(), 0);
   assert.equal(await action('b', 'batch-retry-failed').count(), 1);
+  fixture.queue.autoPause = { kind: 'request-limit', message: 'HTTP 429', nextRetryAt: new Date(Date.now()+3600000).toISOString() };
+  fixture.queue.error = 'HTTP 429';
+  fixture.queue.requestLimitRecovery = { enabled: true, nextCheckAt: fixture.queue.autoPause.nextRetryAt, message: '等待后自动先恢复一本' };
+  update(); await page.reload(); await page.locator('.nav[data-view="queue"]').click();
+  await waitTitle('网站限制请求，已自动暂停');
+  assert.match(await page.locator('#queue-control-description').innerText(), /下次检查/);
+  assert.equal(await page.locator('#resume-queue').isEnabled(), false);
+  assert.equal(await page.locator('#pause-queue').isEnabled(), true);
+  assert.equal(await page.locator('#pause-queue').innerText(), '保持暂停（不自动恢复）');
+  await page.locator('#pause-queue').click(); await waitTitle('已手动保持暂停');
+  assert.equal(fixture.queue.autoPause.manual, true);
+  assert.doesNotMatch(await page.locator('#queue-control-description').innerText(), /下次检查/);
+  await page.screenshot({ path: 'test-results/request-limit-recovery-queue.png' });
   assert.deepEqual(errors, []);
   console.log('PASS: queue controls, quota recovery settings and next-check display, manual hold, desktop/mobile layout, no script errors. Isolated fixtures only; no production mutations or downloads.');
 } finally {

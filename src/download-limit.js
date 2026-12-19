@@ -2,8 +2,8 @@
 export function downloadLimitError(kind = 'quota', { httpStatus } = {}) {
   const quota = kind === 'quota';
   return Object.assign(new Error(quota
-    ? '网站明确提示下载额度已用完，已自动暂停新的下载。额度恢复后请手动继续。'
-    : '网站返回 HTTP 429，已自动暂停新的下载。可能是请求过于频繁或额度限制，请检查网站提示后手动继续。'),
+    ? '网站明确提示下载额度已用完，已自动暂停新的下载并保留任务，等待额度恢复。'
+    : '网站返回 HTTP 429，已自动暂停新的下载。可能是请求过于频繁或额度限制，等待后将先恢复一本，再继续其他任务。'),
   { code: quota ? 'DOWNLOAD_QUOTA_EXHAUSTED' : 'DOWNLOAD_REQUEST_LIMITED', ...(httpStatus ? { httpStatus } : {}), needsUser: quota });
 }
 

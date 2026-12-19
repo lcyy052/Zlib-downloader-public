@@ -17,6 +17,7 @@ import { QuotaRecovery, quotaRecoverySettings } from './quota-recovery.js';
 import { planSettingsUpdate } from './settings-update.js';
 import { AccessRecovery, accessRecoverySettings } from './access-recovery.js';
 import { runBooklistImport } from './booklist-recovery.js';
+import { RequestLimitRecovery } from './request-limit-recovery.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const demo = process.argv.includes('--demo');
@@ -58,6 +59,7 @@ const queue = new DownloadQueue({ file: path.join(dataDir, 'queue.json'), provid
 await queue.init();
 const quotaRecovery = new QuotaRecovery({ queue, provider, getSettings: () => settings, onChange: queueChanged, onEvent: (event, details) => diagnostics.record(event, details) });
 const accessRecovery = new AccessRecovery({ queue, provider, getSettings: () => settings, onChange: queueChanged, onEvent: (event, details) => diagnostics.record(event, details) });
+const requestLimitRecovery = new RequestLimitRecovery({ queue, provider, onChange: queueChanged });
 let matching = null;
 const websiteBooklistFile = path.join(dataDir, 'website-booklist.json');
 let websiteBooklist = null, importController = null, importTask = null;
@@ -269,7 +271,7 @@ try {
   origin = `http://127.0.0.1:${port}`;
   diagnostics.record(started.reused ? 'reused' : 'ready', { port });
   if (!started.reused) {
-    quotaRecovery.start(); accessRecovery.start();
+    quotaRecovery.start(); accessRecovery.start(); requestLimitRecovery.start();
     if (websiteBooklist?.recovery?.automatic && !websiteBooklist.complete && websiteBooklist.checkpoint) {
       try {
         const savedUrl = validateBooklistUrl(websiteBooklist.url, settings.site);
@@ -294,7 +296,7 @@ async function shutdown(reason) {
   importController?.abort(Object.assign(new Error('程序退出，保留自动续读'), { code: 'APP_SHUTDOWN' }));
   for (const client of clients) client.end();
   server.close();
-  await accessRecovery.close(); await quotaRecovery.close();
+  await requestLimitRecovery.close(); await accessRecovery.close(); await quotaRecovery.close();
   await queue.close(); await provider.close(); await importTask; process.exit(0);
 }
 function requestShutdown(reason) {

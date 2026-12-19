@@ -406,7 +406,7 @@ export class LibraryProvider {
         if (resumeProbe) await page.setExtraHTTPHeaders({ 'Cache-Control': 'no-cache' });
         response = await page.goto(book.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       }
-      if (response?.status() === 429) throw downloadHttpError(429);
+      if (response?.status() === 429) throw downloadHttpError(429, { retryAfter: response.headers()['retry-after'] });
       if (hold && (!response?.ok() || !sameBookPage(page.url(), book.url))) throw hold;
       const initialLimit = await downloadLimitOnPage(page);
       if (hold?.quota || (resumeProbe && response?.ok() && initialLimit?.quota)) {

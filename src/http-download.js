@@ -54,7 +54,7 @@ export async function downloadHttp({ url, destination, headers = {}, signal, onP
       const limit = downloadLimitFromText(await readDownloadNotice(response), response.status);
       if (limit) throw limit;
     }
-    if (!response.ok) throw downloadHttpError(response.status);
+    if (!response.ok) throw downloadHttpError(response.status, { retryAfter: response.headers.get('retry-after') });
     if (isPage) throw new Error('网站返回了网页而非电子书，请检查登录状态或下载额度');
     if (!response.body) throw new Error('下载服务器没有返回文件内容');
     armIdle(idleTimeoutMs, idleMessage);

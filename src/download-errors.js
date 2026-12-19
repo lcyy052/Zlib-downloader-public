@@ -11,8 +11,15 @@ export function isRetryableDownloadHttpError(error) {
 }
 
 // Keep status and wording consistent for HTTP, browser navigation and CDP.
-export function downloadHttpError(status) {
-  if (status === 429) return downloadLimitError('request-limit', { httpStatus: status });
+export function downloadRetryAt(value, now = Date.now()) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  const time = /^\d+$/.test(text) ? now + Number(text) * 1000 : /[a-z]/i.test(text) ? Date.parse(text) : NaN;
+  return Number.isFinite(time) && time <= 8640000000000000 ? new Date(Math.max(now, time)).toISOString() : null;
+}
+
+export function downloadHttpError(status, { retryAfter, now } = {}) {
+  if (status === 429) return Object.assign(downloadLimitError('request-limit', { httpStatus: status }), { retryAt: downloadRetryAt(retryAfter, now) });
   const reasons = { 410: '下载链接已失效', 502: '网关错误', 503: '服务暂时不可用', 504: '网关超时', 522: '网站源站连接超时' };
   let message;
   if (status === 429) message = '下载服务器返回 HTTP 429（请求过于频繁或达到下载限制）。请暂停下载，稍后再试，并检查网站显示的下载额度。';

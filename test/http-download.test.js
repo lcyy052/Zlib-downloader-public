@@ -18,6 +18,18 @@ test('downloadHttp preserves 522 status and leaves no partial file', async () =>
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('a direct download 429 preserves Retry-After and leaves no partial file', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'zlib-http-429-'));
+  try {
+    const before = Date.now();
+    await assert.rejects(downloadHttp({
+      url: 'https://fixture.example/file', destination: path.join(dir, 'book.pdf'),
+      fetchImpl: async () => new Response('Too Many Requests', { status: 429, headers: { 'content-type': 'text/plain', 'retry-after': '3600' } }),
+    }), error => error.code === 'DOWNLOAD_REQUEST_LIMITED' && Date.parse(error.retryAt) >= before+3600000);
+    assert.deepEqual(await readdir(dir), []);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('downloadHttp streams a binary response and reports byte progress', async () => {
   const payload = Buffer.from('fixture ebook payload');
   const server = http.createServer((request, response) => {

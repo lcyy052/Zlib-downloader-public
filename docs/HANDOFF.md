@@ -78,7 +78,7 @@ src/quota-recovery.js 由服务管理生命周期，每分钟检查定时器，�
 
 provider.checkDownloadQuota 新建后台页面，带 no-cache 读取站点首页、检查 HTTP/验证/登录页面，读取明确的已用/限额，关闭自身页面；不点击下载按钮、不刷新用户正在验证的页面。DownloadQueue.resumeAfterQuotaCheck 需要当前 autoPause 对象一致、非 manual、无其他保存异常、新计数明确可用且限额匹配原账号，才清除全局门。仅有明确耗尽文字但无原计数时不自动恢复，以免把游客额度当作账号恢复。已有失败不重排，各 source.state 不修改。
 
-全局 pause 把额度原因标为 manual 并持久化，防止计时器或正在进行的检查覆盖用户选择；设置版本 generation、暂停原因对象一致性与 closing 状态保护并发。关闭服务先取消并等待额度探测再关闭队列/浏览器。HTTP 429 不自动恢复；不根据本机午夜猜测额度重置。test/quota-recovery.test.js 用可控时钟覆盖调度、未知/变化额度、手动优先、关闭与设置竞态；test:quota 用真实隔离 Chrome 验证 fresh 页面、错误/登录/矛盾提示、关闭标签页和零下载点击。
+全局 pause 把额度原因标为 manual 并持久化，防止计时器或正在进行的检查覆盖用户选择；设置版本 generation、暂停原因对象一致性与 closing 状态保护并发。关闭服务先取消并等待额度探测再关闭队列/浏览器。额度检查不接管 HTTP 429 的等待恢复，该流程由独立的队列限流恢复模块处理；不根据本机午夜猜测额度重置。test/quota-recovery.test.js 用可控时钟覆盖调度、未知/变化额度、手动优先、关闭与设置竞态；test:quota 用真实隔离 Chrome 验证 fresh 页面、错误/登录/矛盾提示、关闭标签页和零下载点击。
 
 POST /api/quota-recovery/wait 是明确授权接管手动暂停队列的入口；先读取新页面，确认已用/限额确实耗尽，再调用 DownloadQueue.waitForQuotaRecovery，仅保存全局原因，不调用 download、不修改 jobs 或 sources。controlVersion 防止检查期间的手动暂停/继续被覆盖。需要有可运行的 queued 任务、无活动传输、无其他队列错误；配置开关单独开启不会绕过这些条件。
 
@@ -86,7 +86,7 @@ POST /api/quota-recovery/wait 是明确授权接管手动暂停队列的入口�
 
 历史兼容问题包括附件交由 Chrome 原生下载管理器时发生异常。当前回退用响应流，不应重新引入第二套 `Browser.setDownloadBehavior` 控制，不能用一次本地原生下载成功推断真实 CDN 下载稳定。
 
-HTTP 410/502/503/504/522 和部分网络超时有限重试；522 使用更长退避。429 不应无节制重试，应提示检查网站额度。错误尽量保留 HTTP 状态，不只显示 Chrome 的通用网络失败。
+HTTP 410/502/503/504/522 和部分网络超时有限重试；522 使用更长退避。下载 429 由 src/request-limit-recovery.js 统一安排队列等待，依次退避 1、2、5、15、30 分钟并遵守 Retry-After。恢复时保留 request-limit 门和连续受限次数，只处理一本，实际下载成功后清除该门并恢复并发。复用已有文件或单本失败不清除门，手动暂停、存储异常和人工验证优先。等待状态随 autoPause 持久化，重启后保留等待时间，未完成的恢复尝试至少再等待一分钟。错误尽量保留 HTTP 状态，不只显示 Chrome 的通用网络失败。
 
 Node 代理接口依赖较新的运行时。旧 Node、PAC/SOCKS 不支持时回退，不能降低 TLS 校验、复制日常浏览器资料或擅自修改系统代理。
 

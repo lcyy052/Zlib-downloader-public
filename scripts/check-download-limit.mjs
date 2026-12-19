@@ -6,6 +6,7 @@ import os from 'node:os';
 import { LibraryProvider } from '../src/provider.js';
 import { DownloadQueue } from '../src/queue.js';
 import { QuotaRecovery } from '../src/quota-recovery.js';
+import { RequestLimitRecovery } from '../src/request-limit-recovery.js';
 
 const directory = await mkdtemp(path.join(os.tmpdir(), 'zlib-quota-browser-'));
 const provider = new LibraryProvider({ getSettings: () => ({ site: 'https://quota.fixture', browser: 'chrome', downloadConcurrency: 3 }), dataDir: directory, demo: false, headless: true });
@@ -14,10 +15,15 @@ const payload = Buffer.from('%PDF-1.7\nfixture\n%%EOF');
 let clicks = 0, nativeDownloads = 0;
 let probeMode = 'full', probes = 0;
 let restored = false, detailReads = 0;
+let rateRecovered = false, rateFileRequests = 0;
 const server = http.createServer((req, res) => {
   if (req.url === '/file') { res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': payload.length }); res.end(payload); return; }
   if (req.url === '/quota-html') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end('<div role="alert">今日下载额度已用完</div>'); return; }
-  if (req.url === '/limited') { res.writeHead(429, { 'content-type': 'text/plain' }); res.end('Too many requests'); return; }
+  if (req.url === '/limited') {
+    rateFileRequests++;
+    if (rateRecovered) { res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': payload.length }); res.end(payload); return; }
+    res.writeHead(429, { 'content-type': 'text/plain', 'retry-after': '120' }); res.end('Too many requests'); return;
+  }
   res.writeHead(404); res.end();
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -47,6 +53,7 @@ try {
     if (url.pathname.startsWith('/clicked/')) { clicks++; return route.fulfill({ body: '' }); }
     if (url.pathname.startsWith('/dl/')) return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<body><script>location.href=' + JSON.stringify(origin + '/' + url.pathname.split('/').at(-1)) + '</script>' });
     const tag = url.pathname.split('/').at(-1);
+    if (tag === 'detail-429') return route.fulfill({ status: 429, headers: { 'retry-after': '3600' }, body: 'Too many requests' });
     const recovery = ['full', 'scheduled'].includes(tag);
     if (recovery) {
       detailReads++;
@@ -55,7 +62,7 @@ try {
     const counter = recovery ? (restored ? '0/999' : '999/999') : '2/3';
     const script = tag === 'inline' ? "fetch('/clicked/inline');setTimeout(()=>document.querySelector('#alert').innerHTML='今日下载额度已用完',100);return false"
       : tag === 'popup' ? "fetch('/clicked/popup');window.open('/quota-popup');return false" : '';
-    const destination = ['node-quota', 'chrome-quota'].includes(tag) ? 'quota-html' : ['node-429', 'chrome-429'].includes(tag) ? 'limited' : 'file';
+    const destination = ['node-quota', 'chrome-quota'].includes(tag) ? 'quota-html' : ['node-429', 'chrome-429', 'rate-probe'].includes(tag) ? 'limited' : 'file';
     return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<title>Fixture detail</title><div style="display:none"><b>' + counter + '</b><span>每日限额</span></div><div class="bookDetailsBox"><h1>Fixture</h1></div><div class="description">You have reached your daily download limit</div><div class="alert" style="display:none">今日下载额度已用完</div><div role="alert" id="alert"></div><a class="addDownloadedBook" href="/dl/' + destination + '"' + (script ? ' onclick="' + script + '"' : '') + '>Download</a>' });
   });
   const invoke = tag => provider.download(book(tag), directory, new AbortController().signal, update => { if (process.env.QUOTA_FIXTURE_DEBUG === '1') console.log('FIXTURE_PROGRESS', tag, typeof update === 'string' ? update : update.message); });
@@ -115,14 +122,36 @@ try {
     assert.ok(Date.now() - started < 4500, tag + ' must be detected without waiting for start timeout');
     results.push(tag + ' quota detected');
   }
-  await assert.rejects(invoke('node-429'), error => error.code === 'DOWNLOAD_REQUEST_LIMITED');
+  let start429 = Date.now();
+  await assert.rejects(invoke('node-429'), error => error.code === 'DOWNLOAD_REQUEST_LIMITED' && Date.parse(error.retryAt) >= start429+120000);
+  start429 = Date.now();
+  await assert.rejects(invoke('detail-429'), error => error.code === 'DOWNLOAD_REQUEST_LIMITED' && Date.parse(error.retryAt) >= start429+3600000);
   results.push('Node 429 distinct from daily quota');
   const transfer = provider.transferHttp;
   provider.transferHttp = async () => { throw Object.assign(new Error('Fixture unavailable direct path'), { code: 'ECONNREFUSED' }); };
   await assert.rejects(invoke('chrome-quota'), error => error.code === 'DOWNLOAD_QUOTA_EXHAUSTED');
-  await assert.rejects(invoke('chrome-429'), error => error.code === 'DOWNLOAD_REQUEST_LIMITED');
+  start429 = Date.now();
+  await assert.rejects(invoke('chrome-429'), error => error.code === 'DOWNLOAD_REQUEST_LIMITED' && Date.parse(error.retryAt) >= start429+120000);
   provider.transferHttp = transfer;
   results.push('Chrome HTML quota and 429 detected');
+  let rateClock = Date.now();
+  const rateQueue = new DownloadQueue({ file: path.join(directory, 'rate-queue.json'), directory, provider, concurrency: 3, delayMs: 0, now: () => rateClock });
+  const rateMonitor = new RequestLimitRecovery({ queue: rateQueue, provider, now: () => rateClock });
+  try {
+    await rateQueue.init(); await rateQueue.add([book('rate-probe')]); await rateQueue.pumpTask;
+    assert.equal(rateQueue.autoPause.kind, 'request-limit');
+    assert.ok(Date.parse(rateQueue.autoPause.nextRetryAt) >= rateClock+120000);
+    await rateQueue.add([book('after-429')]);
+    const before = rateFileRequests; rateMonitor.tick(); await rateMonitor.pending;
+    assert.equal(rateFileRequests, before, 'Waiting must not issue file requests');
+    rateClock = Date.parse(rateQueue.autoPause.nextRetryAt);
+    rateRecovered = true; rateMonitor.tick(); await rateMonitor.pending; await rateQueue.pumpTask;
+    assert.equal(rateQueue.autoPause, null);
+    assert.ok(rateQueue.jobs.every(job => job.status === 'completed'));
+    assert.equal(rateFileRequests, before+1);
+    for (const job of rateQueue.jobs) assert.deepEqual(await readFile(path.join(directory, job.filename)), payload);
+    results.push('queue-wide 429 cooldown respects server deadline and automatically downloads the first file before the rest');
+  } finally { await rateMonitor.close(); await rateQueue.close(); }
   assert.equal((await readdir(directory)).some(name => name.endsWith('.part')), false);
   assert.equal(nativeDownloads, 0);
   console.log(JSON.stringify({ result: 'PASS', cases: results, nativeDownloads, productionRequests: 0 }));
